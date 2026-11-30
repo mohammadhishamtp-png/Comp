@@ -28,6 +28,7 @@ interface FocusBlockerController {
     fun setBlockShortsAndReels(enabled: Boolean): Boolean
     fun setYoutubeStudyModeEnabled(enabled: Boolean): Boolean
     fun toggleAllowedYoutubeChannel(channelName: String): Boolean
+    fun setLiveTimerRunning(running: Boolean)
     fun recentInterruptions(): List<FocusInterruptionEvent>
 }
 
@@ -96,6 +97,10 @@ class AndroidFocusBlockerController(
 
     override fun toggleAllowedYoutubeChannel(channelName: String): Boolean =
         lockManager.toggleAllowedYoutubeChannel(channelName)
+
+    override fun setLiveTimerRunning(running: Boolean) {
+        lockManager.setLiveTimerRunning(running)
+    }
 
     override fun recentInterruptions(): List<FocusInterruptionEvent> =
         lockManager.config.value.interruptionEvents

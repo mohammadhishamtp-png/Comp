@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.util.Base64
 import com.adhdcompanion.focus.alarm.AlarmScheduler
+import com.adhdcompanion.focus.model.AppGuardMode
 import com.adhdcompanion.focus.model.BlockedAppEvent
 import com.adhdcompanion.focus.model.FocusInterruptionEvent
 import com.adhdcompanion.focus.model.FocusLockConfig
@@ -48,10 +49,15 @@ class FocusLockManager private constructor(context: Context) {
     private val _blockedEvents = MutableStateFlow(loadBlockedEvents())
     val blockedEvents: StateFlow<List<BlockedAppEvent>> = _blockedEvents.asStateFlow()
 
+    private val _blockedNotificationsCount = MutableStateFlow(0)
+    val blockedNotificationsCount: StateFlow<Int> = _blockedNotificationsCount.asStateFlow()
+
     @Volatile
     private var sessionStrictLockSubject: String? = null
     @Volatile
     private var sessionStrictLockEndMillis: Long = 0L
+    @Volatile
+    private var isLiveStudyTimerRunning: Boolean = false
 
     @Suppress("USELESS_ELVIS")
     @Synchronized
@@ -71,6 +77,7 @@ class FocusLockManager private constructor(context: Context) {
             selectedPackages = parsed.selectedPackages ?: emptySet(),
             allowedStudyTools = parsed.allowedStudyTools ?: emptySet(),
             allowedYoutubeChannels = parsed.allowedYoutubeChannels ?: emptySet(),
+            allowedBrowserDomains = parsed.allowedBrowserDomains ?: emptySet(),
             windows = parsed.windows ?: FocusLockConfig().windows,
             cooldownMinutes = normalizedWait,
             hasExitPassword = hasPwd,
@@ -444,6 +451,240 @@ class FocusLockManager private constructor(context: Context) {
     }
 
     @Synchronized
+    fun setBrowserStudyModeEnabled(enabled: Boolean): Boolean {
+        return updateConfigIfAllowed { cfg ->
+            cfg.copy(browserStudyModeEnabled = enabled)
+        }
+    }
+
+    @Synchronized
+    fun addAllowedBrowserDomain(domainRaw: String): Boolean {
+        val cleaned = normalizeDomain(domainRaw)
+        if (cleaned.length < 3 || !cleaned.contains('.')) return false
+        return updateConfigIfAllowed { cfg ->
+            val exists = cfg.allowedBrowserDomains.any { it.equals(cleaned, ignoreCase = true) }
+            if (exists) cfg else cfg.copy(allowedBrowserDomains = cfg.allowedBrowserDomains + cleaned)
+        }
+    }
+
+    @Synchronized
+    fun removeAllowedBrowserDomain(domain: String): Boolean {
+        val cleaned = normalizeDomain(domain)
+        return updateConfigIfAllowed { cfg ->
+            val next = cfg.allowedBrowserDomains.filterNot { it.equals(cleaned, ignoreCase = true) }.toSet()
+            cfg.copy(allowedBrowserDomains = next)
+        }
+    }
+
+    @Synchronized
+    fun toggleAllowedBrowserDomain(domain: String): Boolean {
+        val cleaned = normalizeDomain(domain)
+        if (cleaned.length < 3) return false
+        return updateConfigIfAllowed { cfg ->
+            val exists = cfg.allowedBrowserDomains.any { it.equals(cleaned, ignoreCase = true) }
+            val next = if (exists) {
+                cfg.allowedBrowserDomains.filterNot { it.equals(cleaned, ignoreCase = true) }.toSet()
+            } else {
+                cfg.allowedBrowserDomains + cleaned
+            }
+            cfg.copy(allowedBrowserDomains = next)
+        }
+    }
+
+    fun isBrowserUrlAllowed(urlOrToken: String): Boolean {
+        val cfg = _config.value
+        if (!cfg.browserStudyModeEnabled) return true
+        val trimmed = urlOrToken.trim().lowercase(Locale.US)
+        if (trimmed.isBlank()) return true
+
+        // Allow browser new tabs, internal chrome pages, and common search result pages so students can navigate
+        if (trimmed.startsWith("about:") ||
+            trimmed.startsWith("chrome://") ||
+            trimmed.startsWith("chrome-native://") ||
+            trimmed.startsWith("brave://") ||
+            trimmed.startsWith("edge://") ||
+            trimmed == "search or type web address" ||
+            trimmed == "search or type url" ||
+            trimmed == "search or enter address"
+        ) {
+            return true
+        }
+
+        // If it looks like a plain search query without dots (user hasn't navigated to a domain)
+        if (!trimmed.contains('.') && !trimmed.startsWith("http")) {
+            return true
+        }
+
+        // Allow Google / DuckDuckGo / Bing / Scholar search results
+        if (trimmed.contains("google.com/search") ||
+            trimmed.contains("google.co.in/search") ||
+            trimmed.contains("duckduckgo.com/?") ||
+            trimmed.contains("bing.com/search") ||
+            trimmed.contains("scholar.google.")
+        ) {
+            return true
+        }
+
+        val host = extractHost(trimmed) ?: return true
+        if (host in SEARCH_HOME_HOSTS && !trimmed.contains("/shorts") && !trimmed.contains("/reel")) {
+            return true
+        }
+
+        val allowed = cfg.allowedBrowserDomains
+        if (allowed.isEmpty()) return false
+        return allowed.any { site ->
+            val cleanSite = normalizeDomain(site)
+            cleanSite.isNotEmpty() && (host == cleanSite || host.endsWith(".$cleanSite"))
+        }
+    }
+
+    private fun extractHost(raw: String): String? {
+        val noScheme = raw.substringAfter("://", raw)
+        val authority = noScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val host = authority.substringAfter('@').substringBefore(':').removePrefix("www.").trim()
+        return host.takeIf { it.contains('.') && !it.contains(' ') }
+    }
+
+    private fun normalizeDomain(raw: String): String {
+        val trimmed = raw.trim().lowercase(Locale.US)
+        val noScheme = trimmed.substringAfter("://", trimmed)
+        return noScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            .removePrefix("www.")
+            .trim()
+    }
+
+    @Synchronized
+    fun setUninstallProtectionEnabled(enabled: Boolean): Boolean {
+        val updated = _config.value.copy(uninstallProtectionEnabled = enabled)
+        saveConfig(updated)
+        evaluateAndSyncState(appContext)
+        return true
+    }
+
+    @Synchronized
+    fun setBlockNotificationsDuringFocus(enabled: Boolean): Boolean {
+        val updated = _config.value.copy(blockNotificationsDuringFocus = enabled)
+        saveConfig(updated)
+        evaluateAndSyncState(appContext)
+        return true
+    }
+
+    @Synchronized
+    fun setBlockHomeScreenDuringFocus(enabled: Boolean): Boolean {
+        val updated = _config.value.copy(blockHomeScreenDuringFocus = enabled)
+        saveConfig(updated)
+        evaluateAndSyncState(appContext)
+        return true
+    }
+
+    fun getYoutubeAppMode(cfg: FocusLockConfig = _config.value): AppGuardMode {
+        return when {
+            cfg.youtubeStudyModeEnabled -> AppGuardMode.STUDY_MODE
+            YOUTUBE_PACKAGES.any { it in cfg.selectedPackages } -> AppGuardMode.BLOCK_COMPLETELY
+            else -> AppGuardMode.ALLOW_COMPLETELY
+        }
+    }
+
+    @Synchronized
+    fun setYoutubeAppMode(mode: AppGuardMode): Boolean {
+        return updateConfigIfAllowed { cfg ->
+            when (mode) {
+                AppGuardMode.BLOCK_COMPLETELY -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages + YOUTUBE_PACKAGES,
+                    youtubeStudyModeEnabled = false
+                )
+                AppGuardMode.ALLOW_COMPLETELY -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages - YOUTUBE_PACKAGES,
+                    youtubeStudyModeEnabled = false
+                )
+                AppGuardMode.STUDY_MODE -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages - YOUTUBE_PACKAGES,
+                    youtubeStudyModeEnabled = true,
+                    blockShortsAndReels = true
+                )
+            }
+        }
+    }
+
+    fun getBrowserAppsMode(cfg: FocusLockConfig = _config.value): AppGuardMode {
+        return when {
+            cfg.browserStudyModeEnabled -> AppGuardMode.STUDY_MODE
+            BROWSER_PACKAGES.any { it in cfg.selectedPackages } -> AppGuardMode.BLOCK_COMPLETELY
+            else -> AppGuardMode.ALLOW_COMPLETELY
+        }
+    }
+
+    @Synchronized
+    fun setBrowserAppsMode(mode: AppGuardMode): Boolean {
+        return updateConfigIfAllowed { cfg ->
+            when (mode) {
+                AppGuardMode.BLOCK_COMPLETELY -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages + BROWSER_PACKAGES,
+                    browserStudyModeEnabled = false
+                )
+                AppGuardMode.ALLOW_COMPLETELY -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages - BROWSER_PACKAGES,
+                    browserStudyModeEnabled = false
+                )
+                AppGuardMode.STUDY_MODE -> cfg.copy(
+                    selectedPackages = cfg.selectedPackages - BROWSER_PACKAGES,
+                    browserStudyModeEnabled = true
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    fun ensureMorningStudySchedule(
+        name: String = "Morning Study",
+        startMinuteOfDay: Int = 6 * 60,
+        endMinuteOfDay: Int = 8 * 60,
+        enableShortsBlocker: Boolean = true,
+        enableYoutubeStudyMode: Boolean = false
+    ) {
+        val current = _config.value
+        val wizardWindow = FocusLockWindow(
+            id = "wizard_morning_study",
+            name = name.trim().ifBlank { "Morning Study" },
+            startMinuteOfDay = startMinuteOfDay.coerceIn(0, 23 * 60 + 59),
+            endMinuteOfDay = endMinuteOfDay.coerceIn(0, 23 * 60 + 59),
+            activeDays = setOf(1, 2, 3, 4, 5, 6, 7),
+            isEnabled = true
+        )
+        val filtered = current.windows.filterNot { it.id == "wizard_morning_study" }
+        saveConfig(
+            current.copy(
+                isMasterEnabled = true,
+                blockShortsAndReels = current.blockShortsAndReels || enableShortsBlocker,
+                youtubeStudyModeEnabled = current.youtubeStudyModeEnabled || enableYoutubeStudyMode,
+                windows = listOf(wizardWindow) + filtered
+            )
+        )
+        evaluateAndSyncState(appContext)
+    }
+
+    fun recordBlockedNotification() {
+        _blockedNotificationsCount.value = _blockedNotificationsCount.value + 1
+    }
+
+    @Synchronized
+    fun setLiveTimerRunning(running: Boolean) {
+        if (isLiveStudyTimerRunning == running) return
+        isLiveStudyTimerRunning = running
+        FocusBlockerAccessibilityService.notifyRulesChanged()
+    }
+
+    fun isHomeScreenBlockedNow(): Boolean {
+        return _config.value.blockHomeScreenDuringFocus && isLiveStudyTimerRunning
+    }
+
+    fun shouldBlockNotificationsNow(): Boolean {
+        val cfg = _config.value
+        if (!cfg.blockNotificationsDuringFocus) return false
+        return isLiveStudyTimerRunning || evaluateNow().isBlockingActive
+    }
+
+    @Synchronized
     fun startSessionStrictLock(subjectName: String, durationMinutes: Int = 180): LockEvaluationState {
         val now = System.currentTimeMillis()
         sessionStrictLockSubject = subjectName.trim().ifBlank { "Study" }
@@ -480,6 +721,11 @@ class FocusLockManager private constructor(context: Context) {
         val eval = evaluateNow()
         if (!eval.isBlockingActive) return false
 
+        if (cfg.mode == LockMode.BLOCK_LIST) {
+            if (cfg.youtubeStudyModeEnabled && packageName in YOUTUBE_PACKAGES) return false
+            if (cfg.browserStudyModeEnabled && packageName in BROWSER_PACKAGES) return false
+        }
+
         return when (cfg.mode) {
             LockMode.BLOCK_LIST -> packageName in cfg.selectedPackages
             LockMode.ALLOW_LIST -> packageName !in cfg.selectedPackages
@@ -491,8 +737,9 @@ class FocusLockManager private constructor(context: Context) {
         className: String?,
         screenTokens: List<String>
     ): Boolean {
+        val cfg = _config.value
         val eval = evaluateNow()
-        if (!eval.isBlockingActive) return false
+        if (!eval.isBlockingActive && !cfg.uninstallProtectionEnabled) return false
 
         val isSystemSettingsOrInstaller =
             packageName == "com.android.settings" ||
@@ -757,6 +1004,28 @@ class FocusLockManager private constructor(context: Context) {
         const val MAX_WAIT_MINUTES = 240
         const val MIN_PASSWORD_LENGTH = 4
 
+        val YOUTUBE_PACKAGES = setOf(
+            "com.google.android.youtube",
+            "app.revanced.android.youtube",
+            "app.rvx.android.youtube"
+        )
+
+        val BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.brave.browser",
+            "org.mozilla.firefox",
+            "com.microsoft.emmx",
+            "com.sec.android.app.sbrowser",
+            "com.mi.globalbrowser"
+        )
+
+        val DISTRACTING_PACKAGE_HINTS = listOf(
+            "instagram", "facebook", "whatsapp", "snapchat", "twitter",
+            "x.android", "reddit", "netflix", "hotstar", "primevideo",
+            "spotify", "twitch", "discord", "telegram", "pubg", "bgmi",
+            "freefire", "ludo", "pinterest", "threads", "tiktok"
+        )
+
         val PRESET_STUDY_CHANNELS = listOf(
             "Physics Wallah",
             "Khan Academy",
@@ -770,6 +1039,25 @@ class FocusLockManager private constructor(context: Context) {
             "freeCodeCamp",
             "Gate Smashers",
             "TED-Ed"
+        )
+
+        val PRESET_STUDY_SITES = listOf(
+            "khanacademy.org",
+            "ncert.nic.in",
+            "pw.live",
+            "wikipedia.org",
+            "coursera.org",
+            "leetcode.com",
+            "stackoverflow.com",
+            "scholar.google.com",
+            "mit.edu",
+            "brilliant.org",
+            "geeksforgeeks.org",
+            "nptel.ac.in"
+        )
+
+        private val SEARCH_HOME_HOSTS = setOf(
+            "google.com", "google.co.in", "duckduckgo.com", "bing.com", "search.yahoo.com"
         )
 
         private val STUDY_KEYWORDS = listOf(

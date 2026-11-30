@@ -94,6 +94,7 @@ import com.adhdcompanion.focus.ui.screens.PlannerScreen
 import com.adhdcompanion.focus.ui.screens.SettingsScreen
 import com.adhdcompanion.focus.ui.screens.StatsScreen
 import com.adhdcompanion.focus.ui.screens.StuckScreen
+import com.adhdcompanion.focus.ui.screens.StudyPlanWizardScreen
 import com.adhdcompanion.focus.ui.screens.TimerScreen
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
 import com.adhdcompanion.focus.ui.theme.AmoledOutline
@@ -124,6 +125,7 @@ sealed class FocusDestination(val route: String) {
     data object BrainDump : FocusDestination("brain_dump")
     data object Settings : FocusDestination("settings")
     data object Dashboard : FocusDestination("dashboard")
+    data object StudyPlanWizard : FocusDestination("study_plan_wizard")
 }
 
 data class BlockedRedirectPrompt(
@@ -242,6 +244,16 @@ private fun AuthenticatedAppShell(
         }
     }
 
+    var wizardAutoPrompted by remember(uid) { mutableStateOf(false) }
+    LaunchedEffect(uid, blockedPrompt) {
+        if (!wizardAutoPrompted && blockedPrompt == null && !container.prefs.hasCompletedStudyPlanWizard) {
+            wizardAutoPrompted = true
+            navController.navigate(FocusDestination.StudyPlanWizard.route) {
+                launchSingleTop = true
+            }
+        }
+    }
+
     if (blockedPrompt != null) {
         FocusLockShieldScreen(
             container = container,
@@ -328,7 +340,8 @@ private fun AuthenticatedAppShell(
                                         onOpenStuck = { navController.navigate(FocusDestination.Stuck.route) },
                                         onOpenBrainDump = { navController.navigate(FocusDestination.BrainDump.route) },
                                         onOpenSettings = { navController.navigate(FocusDestination.Settings.route) },
-                                        onOpenShield = { navigatePrimary(FocusDestination.FocusLock) }
+                                        onOpenShield = { navigatePrimary(FocusDestination.FocusLock) },
+                                        onOpenHall = { navigatePrimary(FocusDestination.Groups) }
                                     )
                                 }
                                 Box(
@@ -450,7 +463,8 @@ private fun AuthenticatedAppShell(
                                 onOpenStuck = { navController.navigate(FocusDestination.Stuck.route) },
                                 onOpenBrainDump = { navController.navigate(FocusDestination.BrainDump.route) },
                                 onOpenSettings = { navController.navigate(FocusDestination.Settings.route) },
-                                onOpenShield = { navigatePrimary(FocusDestination.FocusLock) }
+                                onOpenShield = { navigatePrimary(FocusDestination.FocusLock) },
+                                onOpenHall = { navigatePrimary(FocusDestination.Groups) }
                             )
                         }
                     }
@@ -461,6 +475,11 @@ private fun AuthenticatedAppShell(
                             onStartFocusForSubject = { subjectId, subjectName ->
                                 sharedTimerViewModel.focusSubjectIfIdle(subjectId, subjectName)
                                 navigatePrimary(FocusDestination.Timer)
+                            },
+                            onOpenStudyPlanWizard = {
+                                navController.navigate(FocusDestination.StudyPlanWizard.route) {
+                                    launchSingleTop = true
+                                }
                             }
                         )
                     }
@@ -530,7 +549,12 @@ private fun AuthenticatedAppShell(
                         SettingsScreen(
                             container = container,
                             onBack = { navController.popBackStack() },
-                            onOpenFocusLock = { navigatePrimary(FocusDestination.FocusLock) }
+                            onOpenFocusLock = { navigatePrimary(FocusDestination.FocusLock) },
+                            onOpenStudyPlanWizard = {
+                                navController.navigate(FocusDestination.StudyPlanWizard.route) {
+                                    launchSingleTop = true
+                                }
+                            }
                         )
                     }
 
@@ -540,6 +564,17 @@ private fun AuthenticatedAppShell(
                             onBack = { navController.popBackStack() },
                             onOpenPlanner = { navigatePrimary(FocusDestination.Planner) },
                             onOpenFocusLock = { navigatePrimary(FocusDestination.FocusLock) }
+                        )
+                    }
+
+                    composable(FocusDestination.StudyPlanWizard.route) {
+                        StudyPlanWizardScreen(
+                            container = container,
+                            onDone = {
+                                if (!navController.popBackStack()) {
+                                    navigatePrimary(FocusDestination.Timer)
+                                }
+                            }
                         )
                     }
                 }

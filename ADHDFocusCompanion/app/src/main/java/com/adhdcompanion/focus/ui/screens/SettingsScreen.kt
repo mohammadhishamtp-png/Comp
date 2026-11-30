@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.FolderOpen
@@ -104,7 +105,8 @@ import java.util.Locale
 fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit,
-    onOpenFocusLock: () -> Unit
+    onOpenFocusLock: () -> Unit,
+    onOpenStudyPlanWizard: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -357,6 +359,48 @@ fun SettingsScreen(
                                 accessibilityEnabled -> "Accessibility ready · Tap to configure windows & apps"
                                 else -> "Tap to set up Accessibility Blocker & lock windows"
                             },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = OnAmoledMuted
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // 1b. Interactive Study Plan & Screen-Time Impact Wizard
+            AmoledCard(
+                containerColor = AmoledSurface,
+                borderColor = AmoledOutlineSubtle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenStudyPlanWizard)
+                    .testTag("settings_study_plan_wizard_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = FocusEmerald
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Study Plan & Impact Wizard",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmoled
+                        )
+                        Text(
+                            "Reconfigure exam target, 30-day goal & Morning Study lock",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoledMuted
                         )

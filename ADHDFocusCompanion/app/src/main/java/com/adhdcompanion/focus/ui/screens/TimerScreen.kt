@@ -24,13 +24,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -38,6 +46,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Inbox
@@ -59,10 +68,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,12 +91,18 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
+import com.adhdcompanion.focus.blocker.FocusNotificationBlockerService
 import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.model.SoundscapeType
 import com.adhdcompanion.focus.model.StudySubject
@@ -126,11 +144,32 @@ fun TimerScreen(
     onOpenStuck: () -> Unit,
     onOpenBrainDump: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenShield: () -> Unit
+    onOpenShield: () -> Unit,
+    onOpenHall: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val state by timerViewModel.uiState.collectAsState()
     var showSubjectManager by remember { mutableStateOf(false) }
     var showSoundscapeSheet by remember { mutableStateOf(false) }
+    var showUltraFocusSheet by remember { mutableStateOf(false) }
+    var hasNotificationAccess by remember {
+        mutableStateOf(FocusNotificationBlockerService.isNotificationAccessEnabled(context))
+    }
+    var hasAccessibilityEnabled by remember {
+        mutableStateOf(FocusBlockerAccessibilityService.isServiceEnabled(context))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationAccess = FocusNotificationBlockerService.isNotificationAccessEnabled(context)
+                hasAccessibilityEnabled = FocusBlockerAccessibilityService.isServiceEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     if (state.isFullScreenFocus) {
         FullScreenFocusOverlay(
@@ -158,13 +197,51 @@ fun TimerScreen(
         }
     }
 
-    Column(
+    val cosmicDots = remember {
+        listOf(
+            0.10f to 0.06f, 0.24f to 0.14f, 0.38f to 0.04f, 0.56f to 0.11f,
+            0.73f to 0.05f, 0.88f to 0.13f, 0.16f to 0.27f, 0.82f to 0.26f,
+            0.07f to 0.38f, 0.93f to 0.36f, 0.30f to 0.44f, 0.69f to 0.42f,
+            0.14f to 0.54f, 0.87f to 0.52f, 0.46f to 0.20f, 0.61f to 0.31f
+        )
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AmoledBlack)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 14.dp)
     ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        FocusEmerald.copy(alpha = if (state.isRunning) 0.16f else 0.09f),
+                        FocusEmerald.copy(alpha = 0.03f),
+                        Color.Transparent
+                    ),
+                    center = Offset(size.width * 0.5f, size.height * 0.28f),
+                    radius = size.width * 0.85f
+                ),
+                center = Offset(size.width * 0.5f, size.height * 0.28f),
+                radius = size.width * 0.85f
+            )
+            cosmicDots.forEachIndexed { idx, (fx, fy) ->
+                val dotRadius = if (idx % 3 == 0) 1.6.dp.toPx() else 1.0.dp.toPx()
+                val alpha = if (idx % 2 == 0) 0.28f else 0.14f
+                drawCircle(
+                    color = OnAmoled.copy(alpha = alpha),
+                    radius = dotRadius,
+                    center = Offset(size.width * fx, size.height * fy)
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+        ) {
         // 1. Minimalist Top Utility Strip
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -241,7 +318,52 @@ fun TimerScreen(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Live Study Hall Pill (wired to real StudyGroupRepository count)
+        val liveCount = state.liveStudyingCount
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = AmoledSurface.copy(alpha = 0.88f),
+            border = BorderStroke(0.75.dp, AmoledOutlineSubtle),
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onOpenHall)
+                .testTag("timer_hall_pill")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (liveCount > 0) FocusEmerald else OnAmoledSubtle)
+                )
+                Icon(
+                    imageVector = Icons.Filled.Groups,
+                    contentDescription = null,
+                    tint = if (liveCount > 0) FocusEmerald else OnAmoledMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (liveCount > 0) "$liveCount studying live" else "Study Halls · Join live",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = OnAmoled
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Study Halls",
+                    tint = OnAmoledMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         // 2. Unified Segmented Mode Switcher
         val modeIndex = when (state.mode) {
@@ -509,11 +631,71 @@ fun TimerScreen(
         Spacer(Modifier.height(14.dp))
 
         val lockCfg by container.focusLockManager.config.collectAsState()
-        val activeGuardsCount = (if (state.isStrictLockEnabled) 1 else 0) +
-            (if (lockCfg.blockShortsAndReels) 1 else 0) +
-            (if (lockCfg.youtubeStudyModeEnabled) 1 else 0)
+        val ultraActiveCount = (if (state.isStrictLockEnabled) 1 else 0) +
+            (if (lockCfg.youtubeStudyModeEnabled) 1 else 0) +
+            (if (lockCfg.uninstallProtectionEnabled) 1 else 0) +
+            (if (lockCfg.blockNotificationsDuringFocus) 1 else 0) +
+            (if (lockCfg.blockHomeScreenDuringFocus) 1 else 0)
+        val activeGuardsCount = ultraActiveCount + (if (lockCfg.blockShortsAndReels) 1 else 0)
 
-        // 5. Compact 2-Pill Strip: Strict Shield + Soundscape Drawer Trigger
+        // 5. Ultra Focus Settings Hero Pill + Soundscape / Shield Strip
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (ultraActiveCount > 0) FocusEmerald.copy(alpha = 0.12f) else AmoledSurface,
+            border = BorderStroke(
+                0.75.dp,
+                if (ultraActiveCount > 0) FocusEmerald.copy(alpha = 0.5f) else AmoledOutline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { showUltraFocusSheet = true }
+                .testTag("open_ultra_focus_sheet_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = Icons.Filled.Tune,
+                        contentDescription = null,
+                        tint = if (ultraActiveCount > 0) FocusEmerald else OnAmoled,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Ultra Focus",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmoled
+                        )
+                        Text(
+                            text = if (ultraActiveCount > 0) {
+                                "$ultraActiveCount of 5 guards enabled"
+                            } else {
+                                "Strict mode · YT Study · Uninstall & Home guard"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ultraActiveCount > 0) FocusEmerald else OnAmoledMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Ultra Focus Settings",
+                    tint = if (ultraActiveCount > 0) FocusEmerald else OnAmoledMuted
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Compact 2-Pill Strip: Strict Shield + Soundscape Drawer Trigger
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -762,6 +944,122 @@ fun TimerScreen(
         }
 
         Spacer(Modifier.height(24.dp))
+    } // end scrollable Column
+    } // end cosmic root Box
+
+    if (showUltraFocusSheet) {
+        val lockCfg by container.focusLockManager.config.collectAsState()
+        ModalBottomSheet(
+            onDismissRequest = { showUltraFocusSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = AmoledSurfaceElevated,
+            contentColor = OnAmoled
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Ultra Focus Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = OnAmoled
+                )
+                Text(
+                    text = "Protect your focus session with real device guardrails",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OnAmoledMuted
+                )
+
+                if (!hasAccessibilityEnabled) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = FocusAmber.copy(alpha = 0.12f),
+                        border = BorderStroke(0.75.dp, FocusAmber.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Enable Accessibility Shield so guards can act",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoled,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    FocusBlockerAccessibilityService.openAccessibilitySettings(context)
+                                }
+                            ) {
+                                Text("Enable", color = FocusAmber, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.Bolt,
+                    title = "Strict mode",
+                    subtitle = "You cannot quit till timer ends",
+                    checked = state.isStrictLockEnabled,
+                    onCheckedChange = { timerViewModel.toggleStrictLock(it) },
+                    testTag = "ultra_focus_strict_switch"
+                )
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.OndemandVideo,
+                    title = "YouTube Study Mode",
+                    subtitle = "Watch only your whitelisted study channels",
+                    badgeText = "Students' favorite feature",
+                    checked = lockCfg.youtubeStudyModeEnabled,
+                    onCheckedChange = { container.focusLockManager.setYoutubeStudyModeEnabled(it) },
+                    testTag = "ultra_focus_yt_study_switch"
+                )
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.DeleteOutline,
+                    title = "Uninstall Protection",
+                    subtitle = "Cannot uninstall Focus Companion",
+                    checked = lockCfg.uninstallProtectionEnabled,
+                    onCheckedChange = { container.focusLockManager.setUninstallProtectionEnabled(it) },
+                    testTag = "ultra_focus_uninstall_switch"
+                )
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.NotificationsOff,
+                    title = "Block Notifications",
+                    subtitle = if (hasNotificationAccess) {
+                        "Silence non-essential alerts during live focus"
+                    } else {
+                        "Tap toggle to grant Notification Access"
+                    },
+                    checked = lockCfg.blockNotificationsDuringFocus,
+                    onCheckedChange = { enabled ->
+                        container.focusLockManager.setBlockNotificationsDuringFocus(enabled)
+                        if (enabled && !FocusNotificationBlockerService.isNotificationAccessEnabled(context)) {
+                            FocusNotificationBlockerService.openNotificationListenerSettings(context)
+                        }
+                    },
+                    testTag = "ultra_focus_notifications_switch"
+                )
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.Home,
+                    title = "Block home screen",
+                    subtitle = "Keep Focus Companion in front while timer runs",
+                    checked = lockCfg.blockHomeScreenDuringFocus,
+                    onCheckedChange = { container.focusLockManager.setBlockHomeScreenDuringFocus(it) },
+                    testTag = "ultra_focus_home_switch"
+                )
+            }
+        }
     }
 
     if (showSoundscapeSheet) {
@@ -838,6 +1136,97 @@ fun TimerScreen(
             onUpdateSubject = timerViewModel::updateSubject,
             onArchiveSubject = timerViewModel::archiveSubject
         )
+    }
+}
+
+@Composable
+private fun UltraFocusSettingRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+    badgeText: String? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = AmoledSurface,
+        border = BorderStroke(0.75.dp, if (checked) FocusEmerald.copy(alpha = 0.45f) else AmoledOutlineSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onCheckedChange(!checked) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (checked) FocusEmerald else OnAmoledMuted,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnAmoled
+                    )
+                    if (badgeText != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = FocusCoral.copy(alpha = 0.16f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Favorite,
+                                    contentDescription = null,
+                                    tint = FocusCoral,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OnAmoled
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AmoledBlack,
+                    checkedTrackColor = FocusEmerald
+                ),
+                modifier = Modifier.testTag(testTag)
+            )
+        }
     }
 }
 

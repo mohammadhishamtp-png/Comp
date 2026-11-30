@@ -40,11 +40,13 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.PlayDisabled
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
@@ -62,6 +64,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -102,6 +106,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
 import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.model.AppGuardMode
 import com.adhdcompanion.focus.model.FocusLockWindow
 import com.adhdcompanion.focus.model.LockMode
 import com.adhdcompanion.focus.ui.components.AmoledCard
@@ -180,13 +185,19 @@ fun FocusLockScreen(
     var customWaitError by remember { mutableStateOf<String?>(null) }
     var isEditingStudyToolsPicker by remember { mutableStateOf(false) }
     var customYoutubeChannelInput by remember { mutableStateOf("") }
+    var customBrowserDomainInput by remember { mutableStateOf("") }
+    var youtubeRulesExpanded by remember { mutableStateOf(state.config.youtubeStudyModeEnabled) }
+    var browserRulesExpanded by remember { mutableStateOf(state.config.browserStudyModeEnabled) }
+    var distractingSectionExpanded by remember { mutableStateOf(true) }
+    var showPermissionWizard by remember { mutableStateOf(false) }
 
     val isMalfunctioning = state.isAccessibilitySettingOn && !state.isAccessibilityEnabled
     val appCount = state.config.selectedPackages.size
     val anyGuardLive = state.isAccessibilityEnabled && (
         (eval.isBlockingActive && !noBlockAppsYet) ||
             state.config.blockShortsAndReels ||
-            state.config.youtubeStudyModeEnabled
+            state.config.youtubeStudyModeEnabled ||
+            state.config.browserStudyModeEnabled
         )
     val shieldColor = when {
         !state.isAccessibilityEnabled || isMalfunctioning -> FocusCoral
@@ -515,6 +526,22 @@ fun FocusLockScreen(
                                 Text(if (state.hasUsageStatsPermission) "Usage: On" else "Usage Access", color = OnAmoledMuted)
                             }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { showPermissionWizard = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = AmoledSurfaceHigh, contentColor = FocusEmerald),
+                            border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("open_permission_wizard_button")
+                        ) {
+                            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (state.isXiaomiDevice) "Guided HyperOS & Autostart Wizard" else "Guided Permission Setup Wizard",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                         if (state.isAccessibilityEnabled) {
                             Spacer(Modifier.height(8.dp))
                             OutlinedButton(
@@ -727,19 +754,28 @@ fun FocusLockScreen(
 
                 Spacer(Modifier.height(12.dp))
 
-                // Card B: Regain-Style YouTube Study Channels Only
+                // Card B: YouTube 3-Mode Guard Card (Block completely / Allow completely / Study Mode)
+                val youtubeMode = container.focusLockManager.getYoutubeAppMode(state.config)
                 PremiumGlowCard(
-                    accentColor = if (state.config.youtubeStudyModeEnabled) FocusIndigo else OnAmoledSubtle,
-                    borderColor = if (state.config.youtubeStudyModeEnabled) FocusIndigo.copy(alpha = 0.45f) else AmoledOutlineSubtle,
+                    accentColor = when (youtubeMode) {
+                        AppGuardMode.STUDY_MODE -> FocusIndigo
+                        AppGuardMode.BLOCK_COMPLETELY -> FocusCoral
+                        AppGuardMode.ALLOW_COMPLETELY -> OnAmoledSubtle
+                    },
+                    borderColor = when (youtubeMode) {
+                        AppGuardMode.STUDY_MODE -> FocusIndigo.copy(alpha = 0.45f)
+                        AppGuardMode.BLOCK_COMPLETELY -> FocusCoral.copy(alpha = 0.45f)
+                        AppGuardMode.ALLOW_COMPLETELY -> AmoledOutlineSubtle
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("youtube_study_mode_card")
+                        .testTag("youtube_3mode_card")
                 ) {
                     Column(Modifier.padding(16.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                 Box(
@@ -747,161 +783,431 @@ fun FocusLockScreen(
                                         .size(38.dp)
                                         .clip(RoundedCornerShape(11.dp))
                                         .background(
-                                            if (state.config.youtubeStudyModeEnabled) FocusIndigo.copy(alpha = 0.18f) else AmoledSurfaceHigh
+                                            when (youtubeMode) {
+                                                AppGuardMode.STUDY_MODE -> FocusIndigo.copy(alpha = 0.18f)
+                                                AppGuardMode.BLOCK_COMPLETELY -> FocusCoral.copy(alpha = 0.18f)
+                                                AppGuardMode.ALLOW_COMPLETELY -> AmoledSurfaceHigh
+                                            }
                                         ),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        Icons.Filled.School,
+                                        Icons.Filled.OndemandVideo,
                                         contentDescription = null,
-                                        tint = if (state.config.youtubeStudyModeEnabled) FocusIndigo else OnAmoledMuted,
+                                        tint = when (youtubeMode) {
+                                            AppGuardMode.STUDY_MODE -> FocusIndigo
+                                            AppGuardMode.BLOCK_COMPLETELY -> FocusCoral
+                                            AppGuardMode.ALLOW_COMPLETELY -> OnAmoledMuted
+                                        },
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
                                 Spacer(Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        "YouTube Study Channels Only",
+                                        "YouTube",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = OnAmoled
                                     )
                                     Text(
-                                        "Blocks entertainment videos — only your study channels play",
+                                        when (youtubeMode) {
+                                            AppGuardMode.BLOCK_COMPLETELY -> "Blocked completely during focus"
+                                            AppGuardMode.ALLOW_COMPLETELY -> "Allowed (Shorts filter still independent)"
+                                            AppGuardMode.STUDY_MODE -> "Study Mode · ${state.config.allowedYoutubeChannels.size} channels allowed"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = OnAmoledMuted
                                     )
                                 }
                             }
-                            Spacer(Modifier.width(8.dp))
-                            Switch(
-                                checked = state.config.youtubeStudyModeEnabled,
-                                onCheckedChange = viewModel::setYoutubeStudyModeEnabled,
-                                enabled = isRuleEditingAllowed,
-                                modifier = Modifier.testTag("youtube_study_mode_switch")
-                            )
+                            if (youtubeMode == AppGuardMode.STUDY_MODE) {
+                                IconButton(onClick = { youtubeRulesExpanded = !youtubeRulesExpanded }) {
+                                    Icon(
+                                        if (youtubeRulesExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                        contentDescription = "Expand YouTube Study channels",
+                                        tint = FocusIndigo
+                                    )
+                                }
+                            }
                         }
 
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(10.dp))
 
-                        SegmentedModeBar(
-                            options = listOf("Channels Only", "+ Study Keywords"),
-                            selectedIndex = if (state.config.youtubeStrictChannelsOnly) 0 else 1,
-                            onSelect = { idx ->
-                                if (isRuleEditingAllowed) {
-                                    viewModel.setYoutubeStrictChannelsOnly(idx == 0)
-                                }
-                            },
+                        AppThreeModeRow(
+                            label = "Block completely",
+                            selected = youtubeMode == AppGuardMode.BLOCK_COMPLETELY,
+                            accent = FocusCoral,
                             enabled = isRuleEditingAllowed,
-                            accentColor = FocusIndigo,
-                            testTagPrefix = "yt_strict_mode_seg"
+                            onClick = { viewModel.setYoutubeMode(AppGuardMode.BLOCK_COMPLETELY) },
+                            testTag = "yt_mode_block"
+                        )
+                        AppThreeModeRow(
+                            label = "Allow completely",
+                            selected = youtubeMode == AppGuardMode.ALLOW_COMPLETELY,
+                            accent = FocusEmerald,
+                            enabled = isRuleEditingAllowed,
+                            onClick = { viewModel.setYoutubeMode(AppGuardMode.ALLOW_COMPLETELY) },
+                            testTag = "yt_mode_allow"
+                        )
+                        AppThreeModeRow(
+                            label = "Study Mode",
+                            subtitle = "Watch only study channels >",
+                            selected = youtubeMode == AppGuardMode.STUDY_MODE,
+                            accent = FocusIndigo,
+                            enabled = isRuleEditingAllowed,
+                            onClick = {
+                                viewModel.setYoutubeMode(AppGuardMode.STUDY_MODE)
+                                youtubeRulesExpanded = true
+                            },
+                            testTag = "yt_mode_study"
                         )
 
-                        Spacer(Modifier.height(12.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = customYoutubeChannelInput,
-                                onValueChange = { customYoutubeChannelInput = it },
-                                label = { Text("Add channel name or @handle") },
-                                placeholder = { Text("e.g. Physics Wallah") },
-                                singleLine = true,
-                                enabled = isRuleEditingAllowed,
-                                shape = RoundedCornerShape(12.dp),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(
-                                    onDone = {
-                                        if (viewModel.addAllowedYoutubeChannel(customYoutubeChannelInput)) {
-                                            customYoutubeChannelInput = ""
+                        AnimatedVisibility(visible = youtubeMode == AppGuardMode.STUDY_MODE && youtubeRulesExpanded) {
+                            Column(modifier = Modifier.padding(top = 12.dp)) {
+                                SegmentedModeBar(
+                                    options = listOf("Channels Only", "+ Study Keywords"),
+                                    selectedIndex = if (state.config.youtubeStrictChannelsOnly) 0 else 1,
+                                    onSelect = { idx ->
+                                        if (isRuleEditingAllowed) {
+                                            viewModel.setYoutubeStrictChannelsOnly(idx == 0)
                                         }
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("yt_channel_input")
-                            )
-                            Button(
-                                onClick = {
-                                    if (viewModel.addAllowedYoutubeChannel(customYoutubeChannelInput)) {
-                                        customYoutubeChannelInput = ""
-                                    }
-                                },
-                                enabled = isRuleEditingAllowed,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = FocusIndigo,
-                                    contentColor = AmoledBlack
-                                ),
-                                modifier = Modifier
-                                    .height(52.dp)
-                                    .testTag("add_yt_channel_button")
-                            ) {
-                                Icon(Icons.Filled.Add, contentDescription = "Add channel", modifier = Modifier.size(18.dp))
-                            }
-                        }
+                                    },
+                                    enabled = isRuleEditingAllowed,
+                                    accentColor = FocusIndigo,
+                                    testTagPrefix = "yt_strict_mode_seg"
+                                )
 
-                        if (state.config.allowedYoutubeChannels.isNotEmpty()) {
-                            Spacer(Modifier.height(12.dp))
-                            SectionLabel("Allowed Channels (${state.config.allowedYoutubeChannels.size})")
-                            Spacer(Modifier.height(4.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                state.config.allowedYoutubeChannels.sortedBy { it.lowercase() }.forEach { ch ->
-                                    FilterChip(
-                                        selected = true,
+                                Spacer(Modifier.height(10.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = customYoutubeChannelInput,
+                                        onValueChange = { customYoutubeChannelInput = it },
+                                        label = { Text("Add channel name or @handle") },
+                                        placeholder = { Text("e.g. Physics Wallah") },
+                                        singleLine = true,
+                                        enabled = isRuleEditingAllowed,
+                                        shape = RoundedCornerShape(12.dp),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = {
+                                                if (viewModel.addAllowedYoutubeChannel(customYoutubeChannelInput)) {
+                                                    customYoutubeChannelInput = ""
+                                                }
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("yt_channel_input")
+                                    )
+                                    Button(
                                         onClick = {
-                                            if (isRuleEditingAllowed) viewModel.removeAllowedYoutubeChannel(ch)
+                                            if (viewModel.addAllowedYoutubeChannel(customYoutubeChannelInput)) {
+                                                customYoutubeChannelInput = ""
+                                            }
                                         },
                                         enabled = isRuleEditingAllowed,
-                                        label = { Text(ch) },
-                                        leadingIcon = {
-                                            Icon(Icons.Filled.OndemandVideo, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        },
-                                        trailingIcon = {
-                                            Icon(Icons.Filled.Close, contentDescription = "Remove $ch", modifier = Modifier.size(14.dp))
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = FocusIndigo.copy(alpha = 0.22f),
-                                            selectedLabelColor = OnAmoled,
-                                            selectedLeadingIconColor = FocusIndigo,
-                                            selectedTrailingIconColor = OnAmoledMuted
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = FocusIndigo,
+                                            contentColor = AmoledBlack
+                                        ),
+                                        modifier = Modifier
+                                            .height(52.dp)
+                                            .testTag("add_yt_channel_button")
+                                    ) {
+                                        Icon(Icons.Filled.Add, contentDescription = "Add channel", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+
+                                if (state.config.allowedYoutubeChannels.isNotEmpty()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    SectionLabel("Allowed Channels (${state.config.allowedYoutubeChannels.size})")
+                                    Spacer(Modifier.height(4.dp))
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        state.config.allowedYoutubeChannels.sortedBy { it.lowercase() }.forEach { ch ->
+                                            FilterChip(
+                                                selected = true,
+                                                onClick = {
+                                                    if (isRuleEditingAllowed) viewModel.removeAllowedYoutubeChannel(ch)
+                                                },
+                                                enabled = isRuleEditingAllowed,
+                                                label = { Text(ch) },
+                                                leadingIcon = {
+                                                    Icon(Icons.Filled.School, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                },
+                                                trailingIcon = {
+                                                    Icon(Icons.Filled.Close, contentDescription = "Remove $ch", modifier = Modifier.size(14.dp))
+                                                },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = FocusIndigo.copy(alpha = 0.22f),
+                                                    selectedLabelColor = OnAmoled,
+                                                    selectedLeadingIconColor = FocusIndigo,
+                                                    selectedTrailingIconColor = OnAmoledMuted
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(10.dp))
+                                SectionLabel("Quick-Add Study Channels")
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FocusLockManager.PRESET_STUDY_CHANNELS.forEach { preset ->
+                                        val isAdded = state.config.allowedYoutubeChannels.any { it.equals(preset, ignoreCase = true) }
+                                        FilterChip(
+                                            selected = isAdded,
+                                            onClick = { if (isRuleEditingAllowed) viewModel.toggleAllowedYoutubeChannel(preset) },
+                                            enabled = isRuleEditingAllowed,
+                                            label = { Text(preset, fontSize = 12.sp) },
+                                            leadingIcon = if (isAdded) {
+                                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                            } else {
+                                                { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = FocusIndigo.copy(alpha = 0.2f),
+                                                selectedLabelColor = FocusIndigo,
+                                                selectedLeadingIconColor = FocusIndigo
+                                            )
                                         )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // Card C: Browser Apps 3-Mode Guard Card (Block completely / Allow completely / Study Mode)
+                val browserMode = container.focusLockManager.getBrowserAppsMode(state.config)
+                PremiumGlowCard(
+                    accentColor = when (browserMode) {
+                        AppGuardMode.STUDY_MODE -> FocusEmerald
+                        AppGuardMode.BLOCK_COMPLETELY -> FocusCoral
+                        AppGuardMode.ALLOW_COMPLETELY -> OnAmoledSubtle
+                    },
+                    borderColor = when (browserMode) {
+                        AppGuardMode.STUDY_MODE -> FocusEmerald.copy(alpha = 0.45f)
+                        AppGuardMode.BLOCK_COMPLETELY -> FocusCoral.copy(alpha = 0.45f)
+                        AppGuardMode.ALLOW_COMPLETELY -> AmoledOutlineSubtle
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("browser_3mode_card")
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(
+                                            when (browserMode) {
+                                                AppGuardMode.STUDY_MODE -> FocusEmerald.copy(alpha = 0.16f)
+                                                AppGuardMode.BLOCK_COMPLETELY -> FocusCoral.copy(alpha = 0.16f)
+                                                AppGuardMode.ALLOW_COMPLETELY -> AmoledSurfaceHigh
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Public,
+                                        contentDescription = null,
+                                        tint = when (browserMode) {
+                                            AppGuardMode.STUDY_MODE -> FocusEmerald
+                                            AppGuardMode.BLOCK_COMPLETELY -> FocusCoral
+                                            AppGuardMode.ALLOW_COMPLETELY -> OnAmoledMuted
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        "Browser apps",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = OnAmoled
+                                    )
+                                    Text(
+                                        when (browserMode) {
+                                            AppGuardMode.BLOCK_COMPLETELY -> "Chrome, Brave, Firefox, Edge & Mi Browser blocked"
+                                            AppGuardMode.ALLOW_COMPLETELY -> "Browsers allowed (Shorts/Reels URLs filtered)"
+                                            AppGuardMode.STUDY_MODE -> "Study Mode · ${state.config.allowedBrowserDomains.size} sites allowed"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = OnAmoledMuted
+                                    )
+                                }
+                            }
+                            if (browserMode == AppGuardMode.STUDY_MODE) {
+                                IconButton(onClick = { browserRulesExpanded = !browserRulesExpanded }) {
+                                    Icon(
+                                        if (browserRulesExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                        contentDescription = "Expand Browser Study sites",
+                                        tint = FocusEmerald
                                     )
                                 }
                             }
                         }
 
-                        Spacer(Modifier.height(12.dp))
-                        SectionLabel("Quick-Add Study Channels")
-                        Spacer(Modifier.height(4.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            FocusLockManager.PRESET_STUDY_CHANNELS.forEach { preset ->
-                                val isAdded = state.config.allowedYoutubeChannels.any { it.equals(preset, ignoreCase = true) }
-                                FilterChip(
-                                    selected = isAdded,
-                                    onClick = { if (isRuleEditingAllowed) viewModel.toggleAllowedYoutubeChannel(preset) },
-                                    enabled = isRuleEditingAllowed,
-                                    label = { Text(preset, fontSize = 12.sp) },
-                                    leadingIcon = if (isAdded) {
-                                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                                    } else {
-                                        { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = FocusIndigo.copy(alpha = 0.2f),
-                                        selectedLabelColor = FocusIndigo,
-                                        selectedLeadingIconColor = FocusIndigo
+                        Spacer(Modifier.height(10.dp))
+
+                        AppThreeModeRow(
+                            label = "Block completely",
+                            selected = browserMode == AppGuardMode.BLOCK_COMPLETELY,
+                            accent = FocusCoral,
+                            enabled = isRuleEditingAllowed,
+                            onClick = { viewModel.setBrowserMode(AppGuardMode.BLOCK_COMPLETELY) },
+                            testTag = "browser_mode_block"
+                        )
+                        AppThreeModeRow(
+                            label = "Allow completely",
+                            selected = browserMode == AppGuardMode.ALLOW_COMPLETELY,
+                            accent = FocusEmerald,
+                            enabled = isRuleEditingAllowed,
+                            onClick = { viewModel.setBrowserMode(AppGuardMode.ALLOW_COMPLETELY) },
+                            testTag = "browser_mode_allow"
+                        )
+                        AppThreeModeRow(
+                            label = "Study Mode",
+                            subtitle = "View only study sites >",
+                            selected = browserMode == AppGuardMode.STUDY_MODE,
+                            accent = FocusEmerald,
+                            enabled = isRuleEditingAllowed,
+                            onClick = {
+                                viewModel.setBrowserMode(AppGuardMode.STUDY_MODE)
+                                browserRulesExpanded = true
+                            },
+                            testTag = "browser_mode_study"
+                        )
+
+                        AnimatedVisibility(visible = browserMode == AppGuardMode.STUDY_MODE && browserRulesExpanded) {
+                            Column(modifier = Modifier.padding(top = 12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = customBrowserDomainInput,
+                                        onValueChange = { customBrowserDomainInput = it },
+                                        label = { Text("Add study site domain") },
+                                        placeholder = { Text("e.g. wikipedia.org") },
+                                        singleLine = true,
+                                        enabled = isRuleEditingAllowed,
+                                        shape = RoundedCornerShape(12.dp),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = {
+                                                if (viewModel.addAllowedBrowserDomain(customBrowserDomainInput)) {
+                                                    customBrowserDomainInput = ""
+                                                }
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("browser_domain_input")
                                     )
-                                )
+                                    Button(
+                                        onClick = {
+                                            if (viewModel.addAllowedBrowserDomain(customBrowserDomainInput)) {
+                                                customBrowserDomainInput = ""
+                                            }
+                                        },
+                                        enabled = isRuleEditingAllowed,
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = FocusEmerald,
+                                            contentColor = AmoledBlack
+                                        ),
+                                        modifier = Modifier
+                                            .height(52.dp)
+                                            .testTag("add_browser_domain_button")
+                                    ) {
+                                        Icon(Icons.Filled.Add, contentDescription = "Add study domain", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+
+                                if (state.config.allowedBrowserDomains.isNotEmpty()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    SectionLabel("Allowed Study Sites (${state.config.allowedBrowserDomains.size})")
+                                    Spacer(Modifier.height(4.dp))
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        state.config.allowedBrowserDomains.sortedBy { it.lowercase() }.forEach { domain ->
+                                            FilterChip(
+                                                selected = true,
+                                                onClick = {
+                                                    if (isRuleEditingAllowed) viewModel.removeAllowedBrowserDomain(domain)
+                                                },
+                                                enabled = isRuleEditingAllowed,
+                                                label = { Text(domain) },
+                                                leadingIcon = {
+                                                    Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                },
+                                                trailingIcon = {
+                                                    Icon(Icons.Filled.Close, contentDescription = "Remove $domain", modifier = Modifier.size(14.dp))
+                                                },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = FocusEmerald.copy(alpha = 0.2f),
+                                                    selectedLabelColor = OnAmoled,
+                                                    selectedLeadingIconColor = FocusEmerald,
+                                                    selectedTrailingIconColor = OnAmoledMuted
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(10.dp))
+                                SectionLabel("Quick-Add Study Sites")
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FocusLockManager.PRESET_STUDY_SITES.forEach { preset ->
+                                        val isAdded = state.config.allowedBrowserDomains.any { it.equals(preset, ignoreCase = true) }
+                                        FilterChip(
+                                            selected = isAdded,
+                                            onClick = { if (isRuleEditingAllowed) viewModel.toggleAllowedBrowserDomain(preset) },
+                                            enabled = isRuleEditingAllowed,
+                                            label = { Text(preset, fontSize = 12.sp) },
+                                            leadingIcon = if (isAdded) {
+                                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                            } else {
+                                                { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = FocusEmerald.copy(alpha = 0.2f),
+                                                selectedLabelColor = FocusEmerald,
+                                                selectedLeadingIconColor = FocusEmerald
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1018,6 +1324,104 @@ fun FocusLockScreen(
                             Text("Loading installed apps…", style = MaterialTheme.typography.bodySmall, color = OnAmoledMuted)
                         }
                     } else {
+                        val distractingInstalled = state.installedApps.filter { appInfo ->
+                            val hay = "${appInfo.packageName} ${appInfo.label}".lowercase(Locale.getDefault())
+                            FocusLockManager.DISTRACTING_PACKAGE_HINTS.any { hint -> hay.contains(hint) }
+                        }
+                        if (!isEditingStudyToolsPicker && state.appSearchQuery.isBlank() && distractingInstalled.isNotEmpty()) {
+                            val allDistractingBlocked = distractingInstalled.all { it.packageName in state.config.selectedPackages }
+                            AmoledCard(
+                                containerColor = AmoledSurface,
+                                borderColor = AmoledOutlineSubtle,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("distracting_quick_toggles_card")
+                            ) {
+                                Column(Modifier.padding(vertical = 4.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { distractingSectionExpanded = !distractingSectionExpanded }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                if (distractingSectionExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                                contentDescription = "Toggle Distracting list",
+                                                tint = OnAmoledMuted,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "Distracting (${distractingInstalled.size})",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = OnAmoled
+                                            )
+                                        }
+                                        Switch(
+                                            checked = allDistractingBlocked,
+                                            enabled = isRuleEditingAllowed,
+                                            onCheckedChange = { blockAll ->
+                                                distractingInstalled.forEach { appInfo ->
+                                                    val currentlySelected = appInfo.packageName in state.config.selectedPackages
+                                                    if (blockAll != currentlySelected) {
+                                                        viewModel.togglePackageSelection(appInfo.packageName)
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("distracting_master_switch")
+                                        )
+                                    }
+                                    AnimatedVisibility(visible = distractingSectionExpanded) {
+                                        Column {
+                                            distractingInstalled.forEachIndexed { idx, appInfo ->
+                                                val isGuarded = appInfo.packageName in state.config.selectedPackages
+                                                HorizontalDivider(thickness = 0.75.dp, color = AmoledOutlineSubtle)
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(enabled = isRuleEditingAllowed) {
+                                                            viewModel.togglePackageSelection(appInfo.packageName)
+                                                        }
+                                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Column(Modifier.weight(1f)) {
+                                                        Text(
+                                                            appInfo.label,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = OnAmoled,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            appInfo.packageName,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = OnAmoledSubtle,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    Switch(
+                                                        checked = isGuarded,
+                                                        enabled = isRuleEditingAllowed,
+                                                        onCheckedChange = {
+                                                            viewModel.togglePackageSelection(appInfo.packageName)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        }
+
                         val query = state.appSearchQuery.trim().lowercase(Locale.getDefault())
                         val activeSet = if (isEditingStudyToolsPicker) state.config.allowedStudyTools else state.config.selectedPackages
                         val filteredApps = state.installedApps.filter {
@@ -1348,6 +1752,252 @@ fun FocusLockScreen(
             }
         )
     }
+
+    if (showPermissionWizard) {
+        PermissionSetupWizardDialog(
+            isAccessibilityEnabled = state.isAccessibilityEnabled,
+            hasUsageAccess = state.hasUsageStatsPermission,
+            hasOverlayPermission = state.hasOverlayPermission,
+            isBatteryUnrestricted = state.isBatteryUnrestricted,
+            isXiaomiDevice = state.isXiaomiDevice,
+            onOpenAccessibility = { FocusBlockerAccessibilityService.openAccessibilitySettings(context) },
+            onOpenUsageAccess = { FocusBlockerAccessibilityService.openUsageStatsSettings(context) },
+            onOpenOverlay = { FocusBlockerAccessibilityService.openOverlayPermissionSettings(context) },
+            onOpenAppInfo = { FocusBlockerAccessibilityService.openAppInfoSettings(context) },
+            onOpenAutostart = { FocusBlockerAccessibilityService.openAutostartSettings(context) },
+            onRefreshStatus = { viewModel.refreshAccessibilityStatus() },
+            onDismiss = { showPermissionWizard = false }
+        )
+    }
+}
+
+@Composable
+private fun AppThreeModeRow(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    subtitle: String? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) OnAmoled else OnAmoledMuted
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) accent else OnAmoledSubtle
+                )
+            }
+        }
+        RadioButton(
+            selected = selected,
+            onClick = onClick,
+            enabled = enabled,
+            colors = RadioButtonDefaults.colors(
+                selectedColor = accent,
+                unselectedColor = OnAmoledSubtle
+            )
+        )
+    }
+}
+
+@Composable
+private fun PermissionSetupWizardDialog(
+    isAccessibilityEnabled: Boolean,
+    hasUsageAccess: Boolean,
+    hasOverlayPermission: Boolean,
+    isBatteryUnrestricted: Boolean,
+    isXiaomiDevice: Boolean,
+    onOpenAccessibility: () -> Unit,
+    onOpenUsageAccess: () -> Unit,
+    onOpenOverlay: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onOpenAutostart: () -> Unit,
+    onRefreshStatus: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var step by remember { mutableIntStateOf(0) }
+    var confirmedFinished by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AmoledSurfaceElevated,
+        title = {
+            Column {
+                Text(
+                    text = when (step) {
+                        0 -> "Step 1 · Accessibility Shield"
+                        1 -> "Step 2 · Usage Access"
+                        2 -> "Step 3 · Display Pop-up / Overlay"
+                        3 -> if (isXiaomiDevice) "Step 4 · HyperOS Autostart & Battery" else "Step 4 · Battery & Autostart"
+                        else -> "Have you finished all the steps?"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = OnAmoled
+                )
+                Text(
+                    text = "Step ${step + 1} of 5",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FocusEmerald
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (step) {
+                    0 -> {
+                        Text(
+                            "1. On Android 13+ sideloads: tap App Info -> ⋮ -> Allow restricted settings.\n2. Open Accessibility -> Downloaded apps -> turn Focus Companion ON.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                        PermissionDotPill("Accessibility", isAccessibilityEnabled)
+                        Button(
+                            onClick = onOpenAccessibility,
+                            colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Open Accessibility Settings", fontWeight = FontWeight.Bold) }
+                        OutlinedButton(onClick = onOpenAppInfo, modifier = Modifier.fillMaxWidth()) {
+                            Text("Open App Info (Restricted Settings)", color = OnAmoled)
+                        }
+                    }
+                    1 -> {
+                        Text(
+                            "Grant Usage Access so Focus Companion detects active apps reliably.\n\nOn Xiaomi / HyperOS: wait for the 10-second prompt, check \"I'm aware of the possible risks\", and tap OK.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                        PermissionDotPill("Usage Access", hasUsageAccess)
+                        Button(
+                            onClick = onOpenUsageAccess,
+                            colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Open Usage Access Settings", fontWeight = FontWeight.Bold) }
+                    }
+                    2 -> {
+                        Text(
+                            "Allow Display over other apps / Pop-up windows while running in background so Study Mode cards and blocker shields appear cleanly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                        PermissionDotPill("Display Over Apps", hasOverlayPermission)
+                        Button(
+                            onClick = onOpenOverlay,
+                            colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Allow Display Over Apps", fontWeight = FontWeight.Bold) }
+                    }
+                    3 -> {
+                        Text(
+                            "1. Turn ON Background Autostart for Focus Companion.\n2. Set App Info -> Battery Saver -> No restrictions so HyperOS never kills the Focus Shield.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                        PermissionDotPill("Battery No Restrictions", isBatteryUnrestricted)
+                        Button(
+                            onClick = onOpenAutostart,
+                            colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Open Background Autostart", fontWeight = FontWeight.Bold) }
+                        OutlinedButton(onClick = onOpenAppInfo, modifier = Modifier.fillMaxWidth()) {
+                            Text("Set Battery -> No Restrictions", color = OnAmoled)
+                        }
+                    }
+                    else -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PermissionDotPill("Access", isAccessibilityEnabled)
+                            PermissionDotPill("Usage", hasUsageAccess)
+                            PermissionDotPill("Overlay", hasOverlayPermission)
+                            PermissionDotPill("Battery", isBatteryUnrestricted)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AmoledSurface,
+                            border = BorderStroke(0.75.dp, if (confirmedFinished) FocusEmerald else AmoledOutlineSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { confirmedFinished = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = confirmedFinished, onClick = { confirmedFinished = true })
+                                Spacer(Modifier.width(8.dp))
+                                Text("Yes, I have finished", color = OnAmoled)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AmoledSurface,
+                            border = BorderStroke(0.75.dp, if (!confirmedFinished) FocusAmber else AmoledOutlineSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { confirmedFinished = false }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = !confirmedFinished, onClick = { confirmedFinished = false })
+                                Spacer(Modifier.width(8.dp))
+                                Text("No, I didn't", color = OnAmoled)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onRefreshStatus()
+                    if (step < 4) {
+                        step += 1
+                    } else if (!confirmedFinished) {
+                        step = 0
+                    } else {
+                        onDismiss()
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack)
+            ) {
+                Text(if (step < 4) "Next" else "Continue", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            if (step > 0) {
+                TextButton(onClick = { step -= 1 }) { Text("Back", color = OnAmoledMuted) }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Close", color = OnAmoledMuted) }
+            }
+        }
+    )
 }
 
 @Composable

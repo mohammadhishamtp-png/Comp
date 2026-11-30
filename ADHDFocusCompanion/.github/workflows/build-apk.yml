@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build APK & AAB
 
 on:
   push:
@@ -154,9 +154,56 @@ jobs:
             exit 1
           fi
 
+      - name: Build release AAB (.aab)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$HOME/.android/debug.keystore"
+          STORE_PASS="android"
+          KEY_ALIAS="androiddebugkey"
+          KEY_PASS="android"
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
+            python3 - <<'PY'
+          import base64, os
+          cleaned = "".join(os.environ["RELEASE_KEYSTORE_BASE64"].split())
+          pad = len(cleaned) % 4
+          if pad:
+              cleaned += "=" * (4 - pad)
+          with open(os.path.expanduser("~/.android/release.keystore"), "wb") as f:
+              f.write(base64.b64decode(cleaned))
+          PY
+            KEYSTORE_FILE="$HOME/.android/release.keystore"
+            STORE_PASS="${RELEASE_STORE_PASSWORD}"
+            KEY_ALIAS="${RELEASE_KEY_ALIAS}"
+            KEY_PASS="${RELEASE_KEY_PASSWORD}"
+            echo "Signing release AAB with configured RELEASE_KEYSTORE_BASE64 secret."
+          else
+            echo "RELEASE_KEYSTORE_BASE64 not configured; signing release AAB with registered debug.keystore."
+          fi
+
+          ANDROID_USER_HOME="$HOME/.android" gradle bundleRelease --stacktrace --no-build-cache \
+            -Pandroid.injected.signing.store.file="${KEYSTORE_FILE}" \
+            -Pandroid.injected.signing.store.password="${STORE_PASS}" \
+            -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
+            -Pandroid.injected.signing.key.password="${KEY_PASS}"
+
+          ls -lh app/build/outputs/bundle/release/*.aab
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-aab
+          path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error

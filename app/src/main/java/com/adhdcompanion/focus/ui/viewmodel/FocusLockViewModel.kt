@@ -5,7 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
 import com.adhdcompanion.focus.blocker.FocusLockManager
+import com.adhdcompanion.focus.blocker.FocusNotificationBlockerService
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.model.AppGuardMode
 import com.adhdcompanion.focus.model.FocusLockConfig
 import com.adhdcompanion.focus.model.FocusLockWindow
 import com.adhdcompanion.focus.model.InstalledAppInfo
@@ -30,6 +32,9 @@ data class FocusLockUiState(
     val isBatteryUnrestricted: Boolean = true,
     val hasOverlayPermission: Boolean = false,
     val hasUsageStatsPermission: Boolean = false,
+    val hasNotificationAccess: Boolean = false,
+    val isXiaomiDevice: Boolean = false,
+    val blockedNotificationsCount: Int = 0,
     val eventsReceivedCount: Long = 0L,
     val lastForegroundPackage: String? = null,
     val serviceError: String? = null,
@@ -67,10 +72,18 @@ class FocusLockViewModel(
             combine(
                 lockManager.config,
                 lockManager.blockedEvents,
+                lockManager.blockedNotificationsCount,
                 secondTicker
-            ) { config, blockedEvents, now ->
-                Triple(config, blockedEvents, lockManager.evaluateNow(now))
-            }.collect { (config, blockedEvents, eval) ->
+            ) { config, blockedEvents, blockedNotifs, now ->
+                listOf(config, blockedEvents, blockedNotifs, lockManager.evaluateNow(now))
+            }.collect { tuple ->
+                @Suppress("UNCHECKED_CAST")
+                val config = tuple[0] as FocusLockConfig
+                @Suppress("UNCHECKED_CAST")
+                val blockedEvents = tuple[1] as List<com.adhdcompanion.focus.model.BlockedAppEvent>
+                val blockedNotifs = tuple[2] as Int
+                val eval = tuple[3] as LockEvaluationState
+
                 val nextLabel = if (!eval.isInScheduledWindow) {
                     lockManager.describeNextWindowStart()
                 } else null
@@ -82,6 +95,9 @@ class FocusLockViewModel(
                     isAccessibilitySettingOn = FocusBlockerAccessibilityService.isAccessibilitySettingOn(appContext),
                     hasOverlayPermission = FocusBlockerAccessibilityService.hasOverlayPermission(appContext),
                     hasUsageStatsPermission = FocusBlockerAccessibilityService.hasUsageStatsPermission(appContext),
+                    hasNotificationAccess = FocusNotificationBlockerService.isNotificationAccessEnabled(appContext),
+                    isXiaomiDevice = FocusBlockerAccessibilityService.isXiaomiOrHyperOsDevice(),
+                    blockedNotificationsCount = blockedNotifs,
                     eventsReceivedCount = FocusBlockerAccessibilityService.eventsReceivedCount,
                     lastForegroundPackage = FocusBlockerAccessibilityService.lastForegroundPackage,
                     serviceError = FocusBlockerAccessibilityService.lastServiceError,
@@ -98,12 +114,15 @@ class FocusLockViewModel(
         val batteryUnrestricted = FocusBlockerAccessibilityService.isIgnoringBatteryOptimizations(appContext)
         val overlayGranted = FocusBlockerAccessibilityService.hasOverlayPermission(appContext)
         val usageStatsGranted = FocusBlockerAccessibilityService.hasUsageStatsPermission(appContext)
+        val notifGranted = FocusNotificationBlockerService.isNotificationAccessEnabled(appContext)
         _uiState.value = _uiState.value.copy(
             isAccessibilityEnabled = liveEnabled,
             isAccessibilitySettingOn = settingOn,
             isBatteryUnrestricted = batteryUnrestricted,
             hasOverlayPermission = overlayGranted,
             hasUsageStatsPermission = usageStatsGranted,
+            hasNotificationAccess = notifGranted,
+            isXiaomiDevice = FocusBlockerAccessibilityService.isXiaomiOrHyperOsDevice(),
             eventsReceivedCount = FocusBlockerAccessibilityService.eventsReceivedCount,
             lastForegroundPackage = FocusBlockerAccessibilityService.lastForegroundPackage,
             serviceError = FocusBlockerAccessibilityService.lastServiceError
@@ -203,6 +222,56 @@ class FocusLockViewModel(
     fun toggleAllowedYoutubeChannel(channelName: String) {
         val updated = lockManager.toggleAllowedYoutubeChannel(channelName)
         if (!updated) notifyLocked()
+    }
+
+    fun setYoutubeMode(mode: AppGuardMode) {
+        val updated = lockManager.setYoutubeAppMode(mode)
+        if (!updated) notifyLocked()
+    }
+
+    fun setBrowserMode(mode: AppGuardMode) {
+        val updated = lockManager.setBrowserAppsMode(mode)
+        if (!updated) {
+            notifyLocked()
+        } else if (mode == AppGuardMode.STUDY_MODE && _uiState.value.config.allowedBrowserDomains.isEmpty()) {
+            _uiState.value = _uiState.value.copy(
+                feedbackMessage = "Browser Study Mode ON — quick-add study sites like khanacademy.org below."
+            )
+        }
+    }
+
+    fun setBrowserStudyModeEnabled(enabled: Boolean) {
+        val updated = lockManager.setBrowserStudyModeEnabled(enabled)
+        if (!updated) notifyLocked()
+    }
+
+    fun addAllowedBrowserDomain(domain: String): Boolean {
+        val ok = lockManager.addAllowedBrowserDomain(domain)
+        if (!ok) {
+            if (!lockManager.canEditRules()) notifyLocked()
+            else _uiState.value = _uiState.value.copy(feedbackMessage = "Enter a valid site domain like khanacademy.org")
+        }
+        return ok
+    }
+
+    fun removeAllowedBrowserDomain(domain: String) {
+        if (!lockManager.removeAllowedBrowserDomain(domain)) notifyLocked()
+    }
+
+    fun toggleAllowedBrowserDomain(domain: String) {
+        if (!lockManager.toggleAllowedBrowserDomain(domain)) notifyLocked()
+    }
+
+    fun setUninstallProtectionEnabled(enabled: Boolean) {
+        lockManager.setUninstallProtectionEnabled(enabled)
+    }
+
+    fun setBlockNotificationsDuringFocus(enabled: Boolean) {
+        lockManager.setBlockNotificationsDuringFocus(enabled)
+    }
+
+    fun setBlockHomeScreenDuringFocus(enabled: Boolean) {
+        lockManager.setBlockHomeScreenDuringFocus(enabled)
     }
 
     fun saveWindow(

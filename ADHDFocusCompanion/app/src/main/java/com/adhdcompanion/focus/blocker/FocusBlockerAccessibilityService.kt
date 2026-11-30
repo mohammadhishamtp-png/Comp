@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -41,7 +42,8 @@ import java.util.Locale
 
 /**
  * Intercepts distracting apps, short-form feeds (YouTube Shorts & Instagram Reels),
- * and non-study YouTube videos (Regain-style Study Channels Only mode).
+ * non-study YouTube videos (PiP & miniplayer safe), non-study websites in browsers,
+ * Home Launcher during active "Block home screen" timer runs, and tamper/uninstall attempts.
  */
 class FocusBlockerAccessibilityService : AccessibilityService() {
 
@@ -50,11 +52,13 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     private var powerManager: PowerManager? = null
 
     private var overlayView: View? = null
+    private val attachedOverlays = mutableListOf<View>()
     private var overlayTitleView: TextView? = null
     private var overlayBodyView: TextView? = null
     private var overlayBadgeView: TextView? = null
     private var overlayPrimaryButton: Button? = null
     private var overlaySecondaryButton: Button? = null
+    private var overlayThirdButton: Button? = null
     private var overlayPasswordButton: Button? = null
 
     private var toastPillView: View? = null
@@ -68,15 +72,23 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     private var lastLoggedPackage: String? = null
     private var lastHomeActionMs = 0L
     private var lastLaunchRedirectMs = 0L
+    private var lastHomeBlockRedirectMs = 0L
     private var lastShortsBackMs = 0L
     private var lastShortsWindowStartMs = 0L
     private var consecutiveShortsHits = 0
     private var lastYtBackMs = 0L
+    private var lastPipDismissMs = 0L
+    private var lastBrowserBackMs = 0L
     private var lastApprovedYtAtMs = 0L
     private var lastContentInspectMs = 0L
     private var homeGracePackage: String? = null
     private var homeGraceUntilMs = 0L
+    @Volatile
+    private var ytStudySuppressedUntilMs = 0L
+    @Volatile
+    private var browserStudySuppressedUntilMs = 0L
     private var cachedEssentialPackages: Set<String> = emptySet()
+    private var cachedHomePackages: Set<String> = emptySet()
     private var isActiveMonitorScheduled = false
 
     private val activeMonitorRunnable = object : Runnable {
@@ -86,9 +98,11 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 val lockManager = FocusLockManager.getInstance(this@FocusBlockerAccessibilityService)
                 val eval = lockManager.evaluateNow()
                 val cfg = lockManager.config.value
-                val inWatchedVideoApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
+                val inWatchedOrBrowserApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
                 val shouldKeepWatching = eval.isBlockingActive ||
-                    ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled) && inWatchedVideoApp)
+                    cfg.uninstallProtectionEnabled ||
+                    lockManager.isHomeScreenBlockedNow() ||
+                    ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled || cfg.browserStudyModeEnabled) && inWatchedOrBrowserApp)
 
                 if (!shouldKeepWatching) {
                     if (activeShieldReason != REASON_TEST_SHIELD) {
@@ -113,8 +127,12 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             val lockManager = FocusLockManager.getInstance(this)
             val eval = lockManager.evaluateNow()
             val cfg = lockManager.config.value
-            val inWatchedVideoApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
-            if (eval.isBlockingActive || ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled) && inWatchedVideoApp)) {
+            val inWatchedOrBrowserApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
+            if (eval.isBlockingActive ||
+                cfg.uninstallProtectionEnabled ||
+                lockManager.isHomeScreenBlockedNow() ||
+                ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled || cfg.browserStudyModeEnabled) && inWatchedOrBrowserApp)
+            ) {
                 inspectCurrentWindowsAndEnforce(event = null)
             } else if (activeShieldReason != REASON_TEST_SHIELD) {
                 removeOverlay()
@@ -146,6 +164,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
 
             windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            cachedHomePackages = runCatching { resolveHomePackages() }.getOrDefault(emptySet())
             cachedEssentialPackages = runCatching { buildEssentialPackages() }.getOrDefault(setOf(packageName))
             Log.d(TAG, "FocusBlockerAccessibilityService connected (full event coverage)")
             onRulesUpdated()
@@ -173,7 +192,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 if (effectivePkg != null) {
                     eventsReceivedCount += 1L
                     if (effectivePkg != packageName) {
-                        if (lastForegroundPackage != effectivePkg && effectivePkg !in YOUTUBE_PACKAGES) {
+                        if (lastForegroundPackage != effectivePkg && effectivePkg !in FocusLockManager.YOUTUBE_PACKAGES) {
                             lastApprovedYtAtMs = 0L
                         }
                         lastForegroundPackage = effectivePkg
@@ -188,17 +207,19 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 ?: runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
                 ?: lastForegroundPackage
 
-            val hasContentGuard = cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled
+            val hasContentGuard = cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled || cfg.browserStudyModeEnabled
             val isInWatchedApp = activePkg in WATCHED_VIDEO_PACKAGES
+            val needsWatch = eval.isBlockingActive ||
+                cfg.uninstallProtectionEnabled ||
+                lockManager.isHomeScreenBlockedNow() ||
+                (hasContentGuard && isInWatchedApp)
 
-            if (!eval.isBlockingActive) {
-                if (!hasContentGuard || !isInWatchedApp) {
-                    stopActiveMonitor()
-                    if (activeShieldReason != REASON_TEST_SHIELD) {
-                        removeOverlay()
-                    }
-                    return
+            if (!needsWatch) {
+                stopActiveMonitor()
+                if (activeShieldReason != REASON_TEST_SHIELD) {
+                    removeOverlay()
                 }
+                return
             }
 
             // Throttle high-frequency content/scroll events to keep battery & CPU tiny
@@ -225,6 +246,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         val eval = lockManager.evaluateNow()
         val cfg = lockManager.config.value
 
+        cachedHomePackages = runCatching { resolveHomePackages() }.getOrDefault(cachedHomePackages)
         cachedEssentialPackages = runCatching { buildEssentialPackages() }
             .getOrDefault(cachedEssentialPackages.ifEmpty { setOf(packageName) })
 
@@ -235,10 +257,32 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             lastForegroundPackage = rootPkg
         }
 
+        // Critical safety: NEVER keep an accessibility shield overlay over Focus Companion itself (unless testing)
+        if (rootPkg == packageName || isMainActivityResumed) {
+            if (overlayView != null && activeShieldReason != REASON_TEST_SHIELD) {
+                removeOverlay()
+            }
+            return
+        }
+
         val candidatePackages = collectCandidatePackages(event, rootPkg)
 
-        if (eval.isBlockingActive) {
-            // 1. Check tamper attempts inside Settings / HyperOS Security / Package Installer
+        // 0. Block Home Screen during live study timer (Regain Ultra Focus toggle)
+        if (lockManager.isHomeScreenBlockedNow() &&
+            rootPkg != null &&
+            rootPkg in cachedHomePackages &&
+            rootPkg != packageName
+        ) {
+            if (now - lastHomeBlockRedirectMs > 900L) {
+                lastHomeBlockRedirectMs = now
+                openMainAppReturnToTimer()
+                showBriefToastPill("Home screen locked while study timer runs")
+            }
+            return
+        }
+
+        // 1. Uninstall / App Info / Accessibility tamper protection (active during Lock OR Uninstall Protection toggle)
+        if (eval.isBlockingActive || cfg.uninstallProtectionEnabled) {
             val settingsOrInstallerPkg = candidatePackages.firstOrNull {
                 it == "com.android.settings" ||
                     it == "com.miui.securitycenter" ||
@@ -255,20 +299,23 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 collectNodeTexts(rootNode, screenTokens, maxTokens = 50, depth = 0)
                 val clsName = runCatching { event?.className?.toString() }.getOrNull()
                 if (lockManager.isTamperAttempt(settingsOrInstallerPkg, clsName, screenTokens)) {
+                    val endText = eval.activeWindow?.let { FocusLockManager.formatMinuteOfDay(it.endMinuteOfDay) }
+                        ?: "Uninstall Protection is turned off"
                     engageShield(
                         blockedPackage = settingsOrInstallerPkg,
                         appLabel = "Device Settings / App Info",
                         reason = REASON_TAMPER,
-                        windowName = eval.activeWindow?.name ?: "Focus",
-                        endText = eval.activeWindow?.let { FocusLockManager.formatMinuteOfDay(it.endMinuteOfDay) }
-                            ?: "end of session",
+                        windowName = eval.activeWindow?.name ?: "Ultra Focus Guard",
+                        endText = endText,
                         useHomeAction = false
                     )
                     return
                 }
             }
+        }
 
-            // 2. Check any visible distracting app (including split-screen, floating windows, or UsageStats)
+        // 2. Hard blocked apps during active focus window / quick lock / session strict lock
+        if (eval.isBlockingActive) {
             val blockedPkg = candidatePackages.firstOrNull { pkg ->
                 if (pkg == homeGracePackage && now < homeGraceUntilMs) {
                     false
@@ -296,35 +343,90 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }
         }
 
-        val activeVideoPkg = candidatePackages.firstOrNull { it in WATCHED_VIDEO_PACKAGES }
-            ?: rootPkg?.takeIf { it in WATCHED_VIDEO_PACKAGES }
+        val activeVideoPkg = rootPkg?.takeIf { it in WATCHED_VIDEO_PACKAGES }
+            ?: candidatePackages.firstOrNull { it in WATCHED_VIDEO_PACKAGES }
+
+        // If YouTube Study Mode overlay is up, immediately dismiss it when YouTube is no longer the primary window
+        if (activeShieldReason == REASON_YT_NON_STUDY && overlayView != null && rootPkg !in FocusLockManager.YOUTUBE_PACKAGES) {
+            removeOverlay()
+        }
+        if (activeShieldReason == REASON_BROWSER_NON_STUDY && overlayView != null && rootPkg !in FocusLockManager.BROWSER_PACKAGES) {
+            removeOverlay()
+        }
+
+        // Quietly stop YouTube PiP floating window if YouTube is NOT the primary foreground window and Study Mode is on
+        if (cfg.youtubeStudyModeEnabled && rootPkg !in FocusLockManager.YOUTUBE_PACKAGES) {
+            handleFloatingYoutubePipIfPresent(now)
+        }
 
         // 3. Shorts & Reels blocker (also enforced automatically if YouTube Study Mode is ON)
-        if ((cfg.blockShortsAndReels || (cfg.youtubeStudyModeEnabled && activeVideoPkg in YOUTUBE_PACKAGES)) &&
+        if ((cfg.blockShortsAndReels || (cfg.youtubeStudyModeEnabled && rootPkg in FocusLockManager.YOUTUBE_PACKAGES)) &&
             activeVideoPkg != null &&
             !(activeVideoPkg == homeGracePackage && now < homeGraceUntilMs)
         ) {
-            if (checkAndExitShortsOrReels(activeVideoPkg, rootNode)) {
+            val inspectRoot = if (rootPkg == activeVideoPkg) rootNode else null
+            if (checkAndExitShortsOrReels(activeVideoPkg, inspectRoot)) {
                 return
             }
         }
 
-        // 4. Regain-style YouTube Study Channels Only guard
+        // 4. Regain-style YouTube Study Channels Only guard (only inspect when YouTube is actual foreground window!)
         if (cfg.youtubeStudyModeEnabled &&
-            activeVideoPkg != null &&
-            activeVideoPkg in YOUTUBE_PACKAGES &&
-            !(activeVideoPkg == homeGracePackage && now < homeGraceUntilMs)
+            rootPkg != null &&
+            rootPkg in FocusLockManager.YOUTUBE_PACKAGES &&
+            !(rootPkg == homeGracePackage && now < homeGraceUntilMs)
         ) {
-            if (inspectAndEnforceYoutubeStudyMode(activeVideoPkg, rootNode, lockManager, eval)) {
+            if (inspectAndEnforceYoutubeStudyMode(rootPkg, rootNode, lockManager, eval)) {
                 return
             }
         }
 
-        // Only dismiss blocking shield when MainActivity is resumed or user navigated safely away
+        // 5. Regain-style Browser Study Sites Only guard
+        if (cfg.browserStudyModeEnabled &&
+            rootPkg != null &&
+            rootPkg in FocusLockManager.BROWSER_PACKAGES &&
+            !(rootPkg == homeGracePackage && now < homeGraceUntilMs)
+        ) {
+            if (inspectAndEnforceBrowserStudyMode(rootPkg, rootNode, lockManager, eval)) {
+                return
+            }
+        }
+
+        // Only dismiss blocking shield when user navigated safely away
         if (overlayView != null && activeShieldReason != REASON_TEST_SHIELD) {
-            if (isMainActivityResumed || (activeShieldReason == REASON_YT_NON_STUDY && activeVideoPkg == null)) {
+            if (isMainActivityResumed ||
+                (activeShieldReason == REASON_YT_NON_STUDY && rootPkg !in FocusLockManager.YOUTUBE_PACKAGES) ||
+                (activeShieldReason == REASON_BROWSER_NON_STUDY && rootPkg !in FocusLockManager.BROWSER_PACKAGES)
+            ) {
                 removeOverlay()
             }
+        }
+    }
+
+    /**
+     * Prevents a non-study YouTube video from persisting inside Android's floating PiP box over other apps.
+     * Never shows a fullscreen overlay here — simply pauses/closes the PiP box quietly if needed.
+     */
+    private fun handleFloatingYoutubePipIfPresent(now: Long) {
+        if (now - lastApprovedYtAtMs < APPROVED_YT_FULLSCREEN_GRACE_MS && lastApprovedYtAtMs > 0L) {
+            return
+        }
+        if (now - lastPipDismissMs < 1500L) return
+
+        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val pipWindow = runCatching { windows }.getOrNull()?.firstOrNull { win ->
+            val wRoot = runCatching { win.root }.getOrNull() ?: return@firstOrNull false
+            val wPkg = runCatching { wRoot.packageName?.toString() }.getOrNull()
+            if (wPkg !in FocusLockManager.YOUTUBE_PACKAGES) return@firstOrNull false
+            val bounds = Rect()
+            runCatching { win.getBoundsInScreen(bounds) }
+            bounds.width() > 0 && bounds.width() < (screenWidth * 0.72f)
+        } ?: return
+
+        val pipRoot = runCatching { pipWindow.root }.getOrNull() ?: return
+        lastPipDismissMs = now
+        if (!clickFirstMatchingNode(pipRoot, PIP_CLOSE_AND_PAUSE_DESCS, maxNodes = 40)) {
+            pauseOrCloseYoutubePlayer(pipRoot)
         }
     }
 
@@ -334,6 +436,9 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
      */
     private fun checkAndExitShortsOrReels(foregroundPkg: String, providedRoot: AccessibilityNodeInfo?): Boolean {
         val root = providedRoot ?: runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val rootPkg = runCatching { root.packageName?.toString() }.getOrNull()
+        if (!rootPkg.isNullOrBlank() && rootPkg != foregroundPkg) return false
+
         val isShortFeed = detectShortsOrReelsFeed(root, foregroundPkg)
         if (!isShortFeed) return false
 
@@ -348,7 +453,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }
 
             val label = when (foregroundPkg) {
-                in YOUTUBE_PACKAGES -> "YouTube Shorts"
+                in FocusLockManager.YOUTUBE_PACKAGES -> "YouTube Shorts"
                 in INSTAGRAM_PACKAGES -> "Instagram Reels"
                 else -> "Shorts / Reels (Browser)"
             }
@@ -361,7 +466,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             if (consecutiveShortsHits >= 3) {
                 consecutiveShortsHits = 0
                 homeGracePackage = foregroundPkg
-                homeGraceUntilMs = now + 900L
+                homeGraceUntilMs = now + 1200L
                 performGlobalAction(GLOBAL_ACTION_HOME)
                 showBriefToastPill("Exited $label · Protect your attention")
             } else {
@@ -375,9 +480,9 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     }
 
     private fun detectShortsOrReelsFeed(root: AccessibilityNodeInfo, pkg: String): Boolean {
-        val isYoutube = pkg in YOUTUBE_PACKAGES
+        val isYoutube = pkg in FocusLockManager.YOUTUBE_PACKAGES
         val isInstagram = pkg in INSTAGRAM_PACKAGES
-        val isBrowser = pkg in BROWSER_PACKAGES
+        val isBrowser = pkg in FocusLockManager.BROWSER_PACKAGES
 
         var foundRemixLabel = false
         var foundShortTabOrReelDyn = false
@@ -457,11 +562,11 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Regain-style YouTube Study Channels Only mode:
-     * - Allows Search so the user can look up their study channel.
-     * - Allows Home / Subscriptions browse screens.
-     * - Whenever a video watch page opens, checks channel name / title metadata against whitelisted channels.
-     * - Preserves fullscreen playback for an already-approved study lecture.
+     * Regain-style YouTube Study Channels Only mode (PiP & Miniplayer Safe):
+     * - Ignores floating PiP windows (never locks the whole device!).
+     * - If collapsed inside bottom Miniplayer while browsing Home/Search, quietly closes/pauses Miniplayer.
+     * - When a non-study video opens full watch screen: PAUSES playback first (preventing PiP), performs Back once,
+     *   and shows a clean dismissible overlay with guaranteed Back/Home/Focus navigation.
      */
     private fun inspectAndEnforceYoutubeStudyMode(
         ytPkg: String,
@@ -470,16 +575,47 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         eval: com.adhdcompanion.focus.model.LockEvaluationState
     ): Boolean {
         val root = providedRoot ?: runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val now = SystemClock.elapsedRealtime()
+        if (now < ytStudySuppressedUntilMs) {
+            return false
+        }
+
+        // Ignore small PiP windows here (handled quietly by handleFloatingYoutubePipIfPresent)
+        val rootRect = Rect()
+        runCatching { root.getBoundsInScreen(rootRect) }
+        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        if (rootRect.width() in 1 until (screenWidth * 0.68f).toInt()) {
+            return false
+        }
+
         val snapshot = captureYoutubeScreenSnapshot(root)
 
         if (snapshot.isSearchScreen) {
             return false
         }
-        if (!snapshot.hasVideoPlayer) {
+
+        // If user is on YouTube Home/Feed with a non-study miniplayer collapsed at the bottom,
+        // quietly close or pause the miniplayer without blocking the user's screen!
+        if (snapshot.isMiniplayerOnly) {
+            if (!lockManager.isYouTubeContentAllowed(snapshot.tokens)) {
+                lastApprovedYtAtMs = 0L
+                if (now - lastPipDismissMs > 1200L) {
+                    lastPipDismissMs = now
+                    if (!clickFirstMatchingNode(root, MINIPLAYER_CLOSE_DESCS, maxNodes = 120)) {
+                        pauseOrCloseYoutubePlayer(root)
+                    }
+                    showBriefToastPill("Non-study miniplayer closed")
+                }
+            }
+            if (activeShieldReason == REASON_YT_NON_STUDY && overlayView != null) {
+                removeOverlay()
+            }
             return false
         }
 
-        val now = SystemClock.elapsedRealtime()
+        if (!snapshot.hasVideoPlayer) {
+            return false
+        }
 
         // Allow fullscreen rotation if user was just watching an approved study lecture
         if (snapshot.isFullscreen && (now - lastApprovedYtAtMs) < APPROVED_YT_FULLSCREEN_GRACE_MS) {
@@ -503,17 +639,20 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
 
         // Video is NOT from any whitelisted study channel
         lastApprovedYtAtMs = 0L
-        if (now - lastYtBackMs > 1000L) {
+        if (now - lastYtBackMs > 1500L) {
             lastYtBackMs = now
             lockManager.recordBlockedAttempt(
                 packageName = "$ytPkg.nonstudy",
                 appLabel = "YouTube (Non-Study)"
             )
+
+            // Pause playback BEFORE going Back so YouTube doesn't minimize into playing PiP!
+            pauseOrCloseYoutubePlayer(root)
             performGlobalAction(GLOBAL_ACTION_BACK)
 
             val cfg = lockManager.config.value
             val allowedPreview = if (cfg.allowedYoutubeChannels.isEmpty()) {
-                "No study channels added yet — open Focus Shield -> Study Channels to add channels like Khan Academy or Physics Wallah."
+                "No study channels added yet — open Focus Shield -> YouTube Study Mode to whitelist channels like Khan Academy or Physics Wallah."
             } else {
                 val preview = cfg.allowedYoutubeChannels.take(4).joinToString(", ")
                 val extra = if (cfg.allowedYoutubeChannels.size > 4) " +${cfg.allowedYoutubeChannels.size - 4} more" else ""
@@ -531,9 +670,147 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         return true
     }
 
+    /**
+     * Regain-style Browser Study Sites Only ("View only study sites"):
+     * - Reads the browser URL/omnibox bar when not actively typing.
+     * - Allows Google/DuckDuckGo/Bing search results and whitelisted study domains.
+     * - Navigates Back & shows dismissible "Study Sites Only" shield for non-study websites.
+     */
+    private fun inspectAndEnforceBrowserStudyMode(
+        browserPkg: String,
+        providedRoot: AccessibilityNodeInfo?,
+        lockManager: FocusLockManager,
+        eval: com.adhdcompanion.focus.model.LockEvaluationState
+    ): Boolean {
+        val root = providedRoot ?: runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val now = SystemClock.elapsedRealtime()
+        if (now < browserStudySuppressedUntilMs) return false
+
+        val addressBar = findBrowserAddressBar(root) ?: return false
+        if (addressBar.isFocused && addressBar.isEditable) {
+            // User is actively typing a URL/search query; wait until submitted
+            return false
+        }
+        val urlText = addressBar.text?.toString()?.trim().orEmpty()
+        if (urlText.isBlank() || lockManager.isBrowserUrlAllowed(urlText)) {
+            if (activeShieldReason == REASON_BROWSER_NON_STUDY && overlayView != null) {
+                removeOverlay()
+            }
+            return false
+        }
+
+        if (now - lastBrowserBackMs > 1500L) {
+            lastBrowserBackMs = now
+            lockManager.recordBlockedAttempt(
+                packageName = "$browserPkg.nonstudy",
+                appLabel = "Browser ($urlText)"
+            )
+            performGlobalAction(GLOBAL_ACTION_BACK)
+
+            val cfg = lockManager.config.value
+            val sitesPreview = if (cfg.allowedBrowserDomains.isEmpty()) {
+                "Blocked $urlText — add study domains like khanacademy.org or ncert.nic.in in Focus Shield."
+            } else {
+                val preview = cfg.allowedBrowserDomains.take(4).joinToString(", ")
+                val extra = if (cfg.allowedBrowserDomains.size > 4) " +${cfg.allowedBrowserDomains.size - 4} more" else ""
+                "Blocked: $urlText\nAllowed study sites:\n$preview$extra"
+            }
+
+            showOrUpdateOverlay(
+                blockedPackage = browserPkg,
+                appLabel = "Non-Study Website",
+                reason = REASON_BROWSER_NON_STUDY,
+                windowName = eval.activeWindow?.name ?: "Browser Study Mode",
+                endText = sitesPreview
+            )
+        }
+        return true
+    }
+
+    private fun findBrowserAddressBar(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_INSPECT_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            val viewId = runCatching { node.viewIdResourceName?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            if (viewId.contains("url_bar") ||
+                viewId.contains("omnibox") ||
+                viewId.contains("location_bar") ||
+                viewId.contains("url_field") ||
+                viewId.contains("mozac_browser_toolbar_url_view")
+            ) {
+                return node
+            }
+            if (depth < MAX_INSPECT_DEPTH) {
+                val count = node.childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
+                for (i in 0 until count) {
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun pauseOrCloseYoutubePlayer(root: AccessibilityNodeInfo): Boolean {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_YT_INSPECT_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            val viewId = runCatching { node.viewIdResourceName?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            val desc = runCatching { node.contentDescription?.toString()?.trim()?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            if ((desc == "pause video" || desc == "pause" || desc.startsWith("pause ")) ||
+                (viewId.contains("play_pause") && desc.contains("pause"))
+            ) {
+                val clicked = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                if (clicked) return true
+            }
+            if (depth < MAX_INSPECT_DEPTH) {
+                val count = node.childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
+                for (i in 0 until count) {
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun clickFirstMatchingNode(
+        root: AccessibilityNodeInfo,
+        targets: Set<String>,
+        maxNodes: Int
+    ): Boolean {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            val viewId = runCatching { node.viewIdResourceName?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            val desc = runCatching { node.contentDescription?.toString()?.trim()?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            val text = runCatching { node.text?.toString()?.trim()?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            if (targets.any { desc.contains(it) || text.contains(it) || viewId.contains(it) }) {
+                if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+            }
+            if (depth < MAX_INSPECT_DEPTH) {
+                val count = node.childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
+                for (i in 0 until count) {
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
+                }
+            }
+        }
+        return false
+    }
+
     private data class YoutubeScreenSnapshot(
         val isSearchScreen: Boolean,
         val hasVideoPlayer: Boolean,
+        val isMiniplayerOnly: Boolean,
         val isFullscreen: Boolean,
         val hasMetadataArea: Boolean,
         val tokens: List<String>
@@ -542,6 +819,8 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     private fun captureYoutubeScreenSnapshot(root: AccessibilityNodeInfo): YoutubeScreenSnapshot {
         var isSearchScreen = false
         var hasVideoPlayer = false
+        var hasMiniplayer = false
+        var hasBottomNavTabs = false
         var hasExitFullscreen = false
         var hasMetadataArea = false
         val tokens = ArrayList<String>(40)
@@ -566,6 +845,19 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 (node.isEditable && viewId.contains("search"))
             ) {
                 isSearchScreen = true
+            }
+
+            if (viewId.contains("floaty_bar") ||
+                viewId.contains("miniplayer") ||
+                viewId.contains("mini_player") ||
+                descLow == "close miniplayer" ||
+                descLow == "expand miniplayer"
+            ) {
+                hasMiniplayer = true
+            }
+
+            if ((textLow == "home" || descLow == "home") && (node.isSelected || viewId.contains("pivot"))) {
+                hasBottomNavTabs = true
             }
 
             if (viewId.contains("player_view") ||
@@ -609,10 +901,12 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }
         }
 
-        val isFullscreen = hasVideoPlayer && hasExitFullscreen && !hasMetadataArea
+        val isMiniplayerOnly = hasMiniplayer || (hasVideoPlayer && hasBottomNavTabs && !hasMetadataArea)
+        val isFullscreen = hasVideoPlayer && hasExitFullscreen && !hasMetadataArea && !isMiniplayerOnly
         return YoutubeScreenSnapshot(
             isSearchScreen = isSearchScreen,
             hasVideoPlayer = hasVideoPlayer,
+            isMiniplayerOnly = isMiniplayerOnly,
             isFullscreen = isFullscreen,
             hasMetadataArea = hasMetadataArea,
             tokens = tokens
@@ -623,8 +917,12 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         val lockManager = FocusLockManager.getInstance(this)
         val eval = lockManager.evaluateNow()
         val cfg = lockManager.config.value
-        val inWatchedVideoApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
-        if (eval.isBlockingActive || ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled) && inWatchedVideoApp)) {
+        val inWatchedOrBrowserApp = lastForegroundPackage in WATCHED_VIDEO_PACKAGES
+        if (eval.isBlockingActive ||
+            cfg.uninstallProtectionEnabled ||
+            lockManager.isHomeScreenBlockedNow() ||
+            ((cfg.blockShortsAndReels || cfg.youtubeStudyModeEnabled || cfg.browserStudyModeEnabled) && inWatchedOrBrowserApp)
+        ) {
             ensureActiveMonitorRunning()
             mainHandler.post {
                 runCatching { inspectCurrentWindowsAndEnforce(event = null) }
@@ -679,18 +977,26 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
 
     private fun collectCandidatePackages(event: AccessibilityEvent?, rootPkg: String?): List<String> {
         val candidates = LinkedHashSet<String>()
+        rootPkg?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
         runCatching { event?.packageName?.toString() }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?.let { candidates.add(it) }
-        rootPkg?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
 
+        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
         runCatching { windows }.getOrNull()?.forEach { win ->
             runCatching {
                 if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                    win.root?.packageName?.toString()
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { candidates.add(it) }
+                    val wPkg = win.root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+                    if (wPkg != null) {
+                        val rect = Rect()
+                        win.getBoundsInScreen(rect)
+                        // Exclude small floating PiP windows from polluting full-app blocker checks
+                        val isSmallPip = rect.width() in 1 until (screenWidth * 0.65f).toInt()
+                        if (!isSmallPip || wPkg !in FocusLockManager.YOUTUBE_PACKAGES) {
+                            candidates.add(wPkg)
+                        }
+                    }
                 }
             }
         }
@@ -836,6 +1142,11 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     ) {
         mainHandler.post {
             runCatching {
+                val now = SystemClock.elapsedRealtime()
+                if (reason == REASON_YT_NON_STUDY && now < ytStudySuppressedUntilMs) return@runCatching
+                if (reason == REASON_BROWSER_NON_STUDY && now < browserStudySuppressedUntilMs) return@runCatching
+                if (reason != REASON_TEST_SHIELD && isMainActivityResumed) return@runCatching
+
                 activeShieldPackage = blockedPackage
                 activeShieldLabel = appLabel
                 activeShieldReason = reason
@@ -843,37 +1154,43 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 val isTamper = reason == REASON_TAMPER
                 val isTest = reason == REASON_TEST_SHIELD
                 val isYtNonStudy = reason == REASON_YT_NON_STUDY
+                val isBrowserNonStudy = reason == REASON_BROWSER_NON_STUDY
+                val isStudyFilter = isYtNonStudy || isBrowserNonStudy
 
                 val badgeText = when {
                     isTest -> "SHIELD TEST OK"
                     isYtNonStudy -> "YOUTUBE STUDY MODE"
+                    isBrowserNonStudy -> "BROWSER STUDY MODE"
                     isTamper -> "SETTINGS GUARDED"
                     else -> "FOCUS SHIELD ACTIVE"
                 }
                 val titleText = when {
                     isTest -> "Blocker overlay works!"
                     isYtNonStudy -> "Study Channels Only"
+                    isBrowserNonStudy -> "Study Sites Only"
                     isTamper -> "Lock rules are protected"
                     else -> "Paused $appLabel"
                 }
                 val bodyText = when {
                     isTest -> "Your accessibility shield overlay rendered properly on this device. Tap either button below to dismiss."
                     isYtNonStudy -> endText
+                    isBrowserNonStudy -> endText
                     isTamper -> "App Info, Uninstall, and Accessibility Settings are guarded during $windowName (active until $endText). Start the cooldown timer inside Focus Companion if you genuinely need to change rules."
                     else -> "$windowName is active until $endText.\nTake one slow breath — no shame, just a gentle redirect back to your current step."
                 }
                 val primaryLabel = when {
                     isTest -> "Close Test Shield"
-                    isYtNonStudy -> "Search Study Channels"
+                    isStudyFilter -> "Got Focus · Return to App"
                     else -> "Return to Focus Companion"
                 }
                 val secondaryLabel = when {
                     isTest -> "Done"
-                    isYtNonStudy -> "Open Shield Rules"
+                    isYtNonStudy -> "Search Study Channels"
+                    isBrowserNonStudy -> "Search Study Sites"
                     else -> "Go to Home Screen"
                 }
 
-                val hasExitPassword = !isTest && !isYtNonStudy && FocusLockManager.getInstance(this).hasExitPassword()
+                val hasExitPassword = !isTest && !isStudyFilter && FocusLockManager.getInstance(this).hasExitPassword()
 
                 val existing = overlayView
                 if (existing != null && existing.isAttachedToWindow) {
@@ -882,17 +1199,19 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                     overlayBodyView?.text = bodyText
                     overlayPrimaryButton?.text = primaryLabel
                     overlaySecondaryButton?.text = secondaryLabel
+                    overlayThirdButton?.visibility = if (isStudyFilter) View.VISIBLE else View.GONE
                     overlayPasswordButton?.visibility = if (hasExitPassword) View.VISIBLE else View.GONE
                     return@runCatching
-                } else if (existing != null) {
-                    overlayView = null
                 }
+
+                // Clear any stale/detached views before adding a fresh overlay so views can NEVER stack!
+                detachAllOverlaysOnMainThread()
 
                 val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.also {
                     windowManager = it
                 }
                 if (wm == null) {
-                    if (!isTest && !isYtNonStudy) openMainAppShield(blockedPackage, appLabel, reason)
+                    if (!isTest && !isStudyFilter) openMainAppShield(blockedPackage, appLabel, reason)
                     return@runCatching
                 }
 
@@ -903,6 +1222,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                     primaryLabel = primaryLabel,
                     secondaryLabel = secondaryLabel,
                     isTest = isTest,
+                    showThirdRulesButton = isStudyFilter,
                     showPasswordExit = hasExitPassword
                 )
                 val params = WindowManager.LayoutParams(
@@ -921,6 +1241,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 }
 
                 wm.addView(overlay, params)
+                attachedOverlays.add(overlay)
                 overlay.requestFocus()
                 overlayView = overlay
                 if (!isTest) {
@@ -929,7 +1250,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }.onFailure { err ->
                 lastServiceError = err.message ?: err.javaClass.simpleName
                 overlayView = null
-                if (reason != REASON_TEST_SHIELD && reason != REASON_YT_NON_STUDY) {
+                if (reason != REASON_TEST_SHIELD && reason != REASON_YT_NON_STUDY && reason != REASON_BROWSER_NON_STUDY) {
                     openMainAppShield(blockedPackage, appLabel, reason)
                 }
             }
@@ -943,6 +1264,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         primaryLabel: String,
         secondaryLabel: String,
         isTest: Boolean = false,
+        showThirdRulesButton: Boolean = false,
         showPasswordExit: Boolean = false
     ): View {
         val density = resources.displayMetrics.density
@@ -956,10 +1278,23 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             setPadding(dp(24), dp(48), dp(24), dp(48))
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    if (isTest || activeShieldReason == REASON_YT_NON_STUDY) {
-                        removeOverlay()
-                    } else {
-                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    when {
+                        isTest -> removeOverlayImmediate()
+                        activeShieldReason == REASON_YT_NON_STUDY -> {
+                            ytStudySuppressedUntilMs = SystemClock.elapsedRealtime() + 4500L
+                            runCatching { rootInActiveWindow?.let { pauseOrCloseYoutubePlayer(it) } }
+                            removeOverlayImmediate()
+                        }
+                        activeShieldReason == REASON_BROWSER_NON_STUDY -> {
+                            browserStudySuppressedUntilMs = SystemClock.elapsedRealtime() + 4500L
+                            removeOverlayImmediate()
+                        }
+                        else -> {
+                            homeGracePackage = activeShieldPackage
+                            homeGraceUntilMs = SystemClock.elapsedRealtime() + 1800L
+                            removeOverlayImmediate()
+                            performGlobalAction(GLOBAL_ACTION_HOME)
+                        }
                     }
                     true
                 } else {
@@ -1035,14 +1370,30 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 val pkg = activeShieldPackage ?: packageName
                 val label = activeShieldLabel ?: "Blocked App"
                 val reason = activeShieldReason
-                removeOverlay()
+                val nowClick = SystemClock.elapsedRealtime()
                 when {
-                    isTest -> Unit
+                    isTest -> removeOverlayImmediate()
                     reason == REASON_YT_NON_STUDY -> {
+                        ytStudySuppressedUntilMs = nowClick + 5000L
                         homeGracePackage = pkg
-                        homeGraceUntilMs = SystemClock.elapsedRealtime() + 850L
+                        homeGraceUntilMs = nowClick + 3500L
+                        runCatching { rootInActiveWindow?.let { pauseOrCloseYoutubePlayer(it) } }
+                        removeOverlayImmediate()
+                        openMainAppReturnToTimer()
                     }
-                    else -> openMainAppShield(pkg, label, reason)
+                    reason == REASON_BROWSER_NON_STUDY -> {
+                        browserStudySuppressedUntilMs = nowClick + 5000L
+                        homeGracePackage = pkg
+                        homeGraceUntilMs = nowClick + 3500L
+                        removeOverlayImmediate()
+                        openMainAppReturnToTimer()
+                    }
+                    else -> {
+                        homeGracePackage = pkg
+                        homeGraceUntilMs = nowClick + 2000L
+                        removeOverlayImmediate()
+                        openMainAppShield(pkg, label, reason)
+                    }
                 }
             }
         }
@@ -1061,23 +1412,54 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             background = secondaryBg
             minHeight = dp(48)
             setOnClickListener {
+                val pkg = activeShieldPackage ?: packageName
                 val reason = activeShieldReason
+                val nowClick = SystemClock.elapsedRealtime()
                 when {
-                    isTest -> removeOverlay()
+                    isTest -> removeOverlayImmediate()
                     reason == REASON_YT_NON_STUDY -> {
-                        removeOverlay()
-                        openFocusLockScreen()
+                        ytStudySuppressedUntilMs = nowClick + 5000L
+                        homeGracePackage = pkg
+                        homeGraceUntilMs = nowClick + 3500L
+                        runCatching { rootInActiveWindow?.let { pauseOrCloseYoutubePlayer(it) } }
+                        removeOverlayImmediate()
+                        openYoutubeSearch(pkg)
+                    }
+                    reason == REASON_BROWSER_NON_STUDY -> {
+                        browserStudySuppressedUntilMs = nowClick + 5000L
+                        homeGracePackage = pkg
+                        homeGraceUntilMs = nowClick + 3500L
+                        removeOverlayImmediate()
+                        openBrowserSearch(pkg)
                     }
                     else -> {
                         homeGracePackage = activeShieldPackage
-                        homeGraceUntilMs = SystemClock.elapsedRealtime() + 850L
-                        removeOverlay()
+                        homeGraceUntilMs = nowClick + 2200L
+                        removeOverlayImmediate()
                         performGlobalAction(GLOBAL_ACTION_HOME)
                     }
                 }
             }
         }
         overlaySecondaryButton = secondaryButton
+
+        val thirdButton = Button(this).apply {
+            text = "Open Shield Rules"
+            isAllCaps = false
+            setTextColor(Color.parseColor("#9AA8B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            background = secondaryBg
+            minHeight = dp(46)
+            visibility = if (showThirdRulesButton) View.VISIBLE else View.GONE
+            setOnClickListener {
+                val nowClick = SystemClock.elapsedRealtime()
+                ytStudySuppressedUntilMs = nowClick + 5000L
+                browserStudySuppressedUntilMs = nowClick + 5000L
+                removeOverlayImmediate()
+                openFocusLockScreen()
+            }
+        }
+        overlayThirdButton = thirdButton
 
         val passwordButton = Button(this).apply {
             text = "Exit Lock with Password"
@@ -1091,7 +1473,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                 val pkg = activeShieldPackage ?: packageName
                 val label = activeShieldLabel ?: "Blocked App"
                 val reason = activeShieldReason
-                removeOverlay()
+                removeOverlayImmediate()
                 openMainAppShield(pkg, label, reason, openPasswordExit = true)
             }
         }
@@ -1135,6 +1517,15 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }
         )
         card.addView(
+            thirdButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        )
+        card.addView(
             passwordButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1153,6 +1544,43 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             )
         )
         return root
+    }
+
+    private fun openMainAppReturnToTimer() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        runCatching { startActivity(intent) }
+    }
+
+    private fun openYoutubeSearch(ytPkg: String) {
+        val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+            setPackage(ytPkg)
+            putExtra("query", "study lecture")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        runCatching { startActivity(searchIntent) }.onFailure {
+            val webSearch = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://www.youtube.com/results?search_query=study+lecture")
+            ).apply {
+                setPackage(ytPkg)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            runCatching { startActivity(webSearch) }.onFailure {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+    }
+
+    private fun openBrowserSearch(browserPkg: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")).apply {
+            setPackage(browserPkg)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
     }
 
     private fun openFocusLockScreen() {
@@ -1182,20 +1610,51 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     }
 
     private fun removeOverlay() {
-        mainHandler.post {
-            val view = overlayView ?: return@post
-            overlayView = null
-            overlayTitleView = null
-            overlayBodyView = null
-            overlayBadgeView = null
-            overlayPrimaryButton = null
-            overlaySecondaryButton = null
-            overlayPasswordButton = null
-            activeShieldReason = REASON_BLOCKED_APP
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeOverlayImmediate()
+        } else {
+            mainHandler.post { removeOverlayImmediate() }
+        }
+    }
+
+    private fun removeOverlayImmediate() {
+        mainHandler.removeCallbacks(followUpEnforceRunnable)
+        detachAllOverlaysOnMainThread()
+    }
+
+    private fun detachAllOverlaysOnMainThread() {
+        overlayView = null
+        overlayTitleView = null
+        overlayBodyView = null
+        overlayBadgeView = null
+        overlayPrimaryButton = null
+        overlaySecondaryButton = null
+        overlayThirdButton = null
+        overlayPasswordButton = null
+        activeShieldReason = REASON_BLOCKED_APP
+        val views = attachedOverlays.toList()
+        attachedOverlays.clear()
+        for (v in views) {
             runCatching {
-                windowManager?.removeViewImmediate(view)
+                windowManager?.removeViewImmediate(v)
+            }.onFailure {
+                runCatching { windowManager?.removeView(v) }
             }
         }
+    }
+
+    private fun resolveHomePackages(): Set<String> {
+        val set = mutableSetOf<String>()
+        runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName?.let { set.add(it) }
+
+            packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
+                .mapNotNull { it.activityInfo?.packageName }
+                .forEach { set.add(it) }
+        }
+        return set
     }
 
     private fun buildEssentialPackages(): Set<String> {
@@ -1212,16 +1671,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             "com.android.settings",
             "com.miui.securitycenter"
         )
-
-        runCatching {
-            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-                ?.activityInfo?.packageName?.let { set.add(it) }
-
-            packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
-                .mapNotNull { it.activityInfo?.packageName }
-                .forEach { set.add(it) }
-        }
+        set.addAll(resolveHomePackages())
 
         runCatching {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -1258,6 +1708,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         const val REASON_BLOCKED_APP = "blocked_app"
         const val REASON_TAMPER = "tamper_attempt"
         const val REASON_YT_NON_STUDY = "youtube_non_study"
+        const val REASON_BROWSER_NON_STUDY = "browser_non_study"
         private const val REASON_TEST_SHIELD = "test_shield"
         private const val ACTIVE_MONITOR_INTERVAL_MS = 600L
         private const val CONTENT_INSPECT_THROTTLE_MS = 180L
@@ -1267,27 +1718,27 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         private const val MAX_CHILDREN_PER_NODE = 20
         private const val APPROVED_YT_FULLSCREEN_GRACE_MS = 3 * 60 * 60_000L
 
-        private val YOUTUBE_PACKAGES = setOf(
-            "com.google.android.youtube",
-            "app.revanced.android.youtube",
-            "app.rvx.android.youtube"
-        )
-
         private val INSTAGRAM_PACKAGES = setOf(
             "com.instagram.android",
             "com.instagram.lite"
         )
 
-        private val BROWSER_PACKAGES = setOf(
-            "com.android.chrome",
-            "com.brave.browser",
-            "org.mozilla.firefox",
-            "com.microsoft.emmx",
-            "com.sec.android.app.sbrowser",
-            "com.mi.globalbrowser"
+        private val WATCHED_VIDEO_PACKAGES =
+            FocusLockManager.YOUTUBE_PACKAGES + INSTAGRAM_PACKAGES + FocusLockManager.BROWSER_PACKAGES
+
+        private val MINIPLAYER_CLOSE_DESCS = setOf(
+            "close miniplayer",
+            "miniplayer_close_button",
+            "dismiss miniplayer",
+            "close player"
         )
 
-        private val WATCHED_VIDEO_PACKAGES = YOUTUBE_PACKAGES + INSTAGRAM_PACKAGES + BROWSER_PACKAGES
+        private val PIP_CLOSE_AND_PAUSE_DESCS = setOf(
+            "close",
+            "dismiss",
+            "pause video",
+            "pause"
+        )
 
         private val IGNORED_YT_UI_LABELS = setOf(
             "home", "shorts", "subscriptions", "you", "library",
@@ -1410,6 +1861,11 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }.getOrDefault(false)
         }
 
+        fun isXiaomiOrHyperOsDevice(): Boolean {
+            val brand = (Build.MANUFACTURER + " " + Build.BRAND).lowercase(Locale.US)
+            return brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
+        }
+
         fun openAccessibilitySettings(context: Context) {
             val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1442,6 +1898,37 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             }
             runCatching { context.startActivity(intent) }
                 .onFailure { openAppInfoSettings(context) }
+        }
+
+        fun openAutostartSettings(context: Context) {
+            val candidates = listOf(
+                Intent("miui.intent.action.OP_AUTO_START").apply {
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent().apply {
+                    component = ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                    )
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent().apply {
+                    component = ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.securitycenter.MainActivity"
+                    )
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            for (intent in candidates) {
+                val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                if (ok) return
+            }
+            openAppInfoSettings(context)
         }
     }
 }

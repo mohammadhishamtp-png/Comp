@@ -79,6 +79,22 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getString(KEY_VOICE_PREF, VOICE_GEMINI_WITH_FALLBACK) ?: VOICE_GEMINI_WITH_FALLBACK
         set(value) = prefs.edit().putString(KEY_VOICE_PREF, value).apply()
 
+    var hasCompletedStudyPlanWizard: Boolean
+        get() = prefs.getBoolean(KEY_STUDY_PLAN_WIZARD_DONE, false)
+        set(value) = prefs.edit().putBoolean(KEY_STUDY_PLAN_WIZARD_DONE, value).apply()
+
+    var onboardingExamDream: String?
+        get() = prefs.getString(KEY_ONBOARDING_EXAM_DREAM, null)
+        set(value) = prefs.edit().putString(KEY_ONBOARDING_EXAM_DREAM, value).apply()
+
+    var onboardingDailyHours: Int
+        get() = prefs.getInt(KEY_ONBOARDING_DAILY_HOURS, 4).coerceIn(1, 16)
+        set(value) = prefs.edit().putInt(KEY_ONBOARDING_DAILY_HOURS, value.coerceIn(1, 16)).apply()
+
+    var onboardingScreenTimeHours: Int
+        get() = prefs.getInt(KEY_ONBOARDING_SCREEN_HOURS, 6).coerceIn(1, 18)
+        set(value) = prefs.edit().putInt(KEY_ONBOARDING_SCREEN_HOURS, value.coerceIn(1, 18)).apply()
+
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
     fun hasGroqApiKey(): Boolean = !groqApiKey.isNullOrBlank()
@@ -94,6 +110,10 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_MORNING_TIME = "morning_briefing_time"
         private const val KEY_MORNING_ALARM_ENABLED = "morning_alarm_enabled"
         private const val KEY_VOICE_PREF = "voice_preference"
+        private const val KEY_STUDY_PLAN_WIZARD_DONE = "study_plan_wizard_done"
+        private const val KEY_ONBOARDING_EXAM_DREAM = "onboarding_exam_dream"
+        private const val KEY_ONBOARDING_DAILY_HOURS = "onboarding_daily_hours"
+        private const val KEY_ONBOARDING_SCREEN_HOURS = "onboarding_screen_hours"
 
         const val VOICE_GEMINI_WITH_FALLBACK = "gemini_with_fallback"
         const val VOICE_ANDROID_ONLY = "android_only"

@@ -93,6 +93,12 @@ data class FocusInterruptionEvent(
     val reason: String
 )
 
+enum class AppGuardMode {
+    BLOCK_COMPLETELY,
+    ALLOW_COMPLETELY,
+    STUDY_MODE
+}
+
 data class FocusLockConfig(
     val isMasterEnabled: Boolean = false,
     val mode: LockMode = LockMode.BLOCK_LIST,
@@ -102,6 +108,11 @@ data class FocusLockConfig(
     val youtubeStudyModeEnabled: Boolean = false,
     val allowedYoutubeChannels: Set<String> = emptySet(),
     val youtubeStrictChannelsOnly: Boolean = true,
+    val browserStudyModeEnabled: Boolean = false,
+    val allowedBrowserDomains: Set<String> = emptySet(),
+    val uninstallProtectionEnabled: Boolean = false,
+    val blockNotificationsDuringFocus: Boolean = false,
+    val blockHomeScreenDuringFocus: Boolean = false,
     val windows: List<FocusLockWindow> = listOf(
         FocusLockWindow(
             id = "default_study_window",

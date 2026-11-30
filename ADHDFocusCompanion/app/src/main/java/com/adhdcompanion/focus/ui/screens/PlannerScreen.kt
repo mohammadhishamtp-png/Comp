@@ -99,7 +99,8 @@ import java.util.Locale
 @Composable
 fun PlannerScreen(
     container: AppContainer,
-    onStartFocusForSubject: (Long, String) -> Unit = { _, _ -> }
+    onStartFocusForSubject: (Long, String) -> Unit = { _, _ -> },
+    onOpenStudyPlanWizard: () -> Unit = {}
 ) {
     val viewModel = viewModel<PlannerViewModel>(factory = ViewModelFactories.planner(container))
     val state by viewModel.uiState.collectAsState()
@@ -132,17 +133,35 @@ fun PlannerScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 14.dp)
     ) {
-        Text(
-            text = "Plan & Timeline",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = OnAmoled
-        )
-        Text(
-            text = "10-minute blocks, subject checklist & exact voice alarms",
-            style = MaterialTheme.typography.bodySmall,
-            color = OnAmoledMuted
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Plan & Timeline",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = OnAmoled
+                )
+                Text(
+                    text = "10-minute blocks, subject checklist & exact voice alarms",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OnAmoledMuted
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenStudyPlanWizard,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.5f)),
+                modifier = Modifier.testTag("planner_study_plan_wizard_button")
+            ) {
+                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = FocusEmerald, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Wizard", color = FocusEmerald, style = MaterialTheme.typography.labelMedium)
+            }
+        }
 
         Spacer(Modifier.height(14.dp))
 

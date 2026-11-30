@@ -45,6 +45,7 @@ data class StudyTimerUiState(
     val isSoundscapePlaying: Boolean = false,
     val soundscapeVolume: Float = 0.55f,
     val blockedDuringSessionCount: Int = 0,
+    val liveStudyingCount: Int = 0,
     val feedbackMessage: String? = null
 ) {
     val selectedSubject: StudySubject?
@@ -120,6 +121,20 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
                     val delta = (events.size - sessionStartBlockedCount).coerceAtLeast(0)
                     _uiState.value = _uiState.value.copy(blockedDuringSessionCount = delta)
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                groupRepo.observeRooms(),
+                groupRepo.observeActiveRoomId()
+            ) { rooms, activeId ->
+                val activeRoom = rooms.firstOrNull { it.id == activeId } ?: rooms.firstOrNull()
+                val roomCount = activeRoom?.members?.count { it.status == StudyMemberStatus.STUDYING } ?: 0
+                val totalCount = rooms.sumOf { r -> r.members.count { it.status == StudyMemberStatus.STUDYING } }
+                maxOf(roomCount, totalCount)
+            }.collect { count ->
+                _uiState.value = _uiState.value.copy(liveStudyingCount = count)
             }
         }
     }
@@ -241,6 +256,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
         if (current.isStrictLockEnabled && !current.isPomodoroBreak) {
             blocker.startSessionStrictLock(subject.name)
         }
+        blocker.setLiveTimerRunning(!current.isPomodoroBreak)
         syncGroupPresence()
         startTicker()
     }
@@ -270,6 +286,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
         }
 
         activeSegmentStartMillis = 0L
+        blocker.setLiveTimerRunning(false)
         blocker.stopSessionStrictLock()
         if (!current.isPomodoroBreak && subject != null) {
             blocker.recordInterruption(subject.name, reason)
@@ -287,6 +304,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
         val current = _uiState.value
         tickerJob?.cancel()
         tickerJob = null
+        blocker.setLiveTimerRunning(false)
         blocker.stopSessionStrictLock()
 
         val now = System.currentTimeMillis()
@@ -404,6 +422,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
                     )
                 }
             }
+            blocker.setLiveTimerRunning(false)
             blocker.stopSessionStrictLock()
             activeSegmentStartMillis = now
             _uiState.value = current.copy(
@@ -418,6 +437,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
             // Break phase completed -> return to ready Focus state
             tickerJob?.cancel()
             tickerJob = null
+            blocker.setLiveTimerRunning(false)
             activeSegmentStartMillis = 0L
             _uiState.value = current.copy(
                 isRunning = false,
@@ -434,6 +454,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
     private fun handleCountdownGoalComplete(current: StudyTimerUiState) {
         tickerJob?.cancel()
         tickerJob = null
+        blocker.setLiveTimerRunning(false)
         blocker.stopSessionStrictLock()
         val now = System.currentTimeMillis()
         val subject = current.selectedSubject
@@ -521,6 +542,7 @@ class StudyTimerViewModel(private val container: AppContainer) : ViewModel() {
 
     override fun onCleared() {
         tickerJob?.cancel()
+        blocker.setLiveTimerRunning(false)
         blocker.stopSessionStrictLock()
         soundscape.stop()
         super.onCleared()
