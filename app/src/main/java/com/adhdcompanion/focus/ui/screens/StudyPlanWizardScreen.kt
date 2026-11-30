@@ -127,7 +127,7 @@ fun StudyPlanWizardScreen(
     var step by remember { mutableIntStateOf(0) }
     var showCategorySheet by remember { mutableStateOf(false) }
 
-    // Step 0: Exam track + search + YPT category
+    // Step 0: Exam track + search + study category
     var examSearchQuery by remember { mutableStateOf("") }
     var selectedCategoryId by remember { mutableStateOf(prefs.studyCategoryId) }
     var selectedExamLabel by remember {
@@ -266,7 +266,7 @@ fun StudyPlanWizardScreen(
                         Icon(Icons.Filled.Category, contentDescription = null, tint = FocusEmerald, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Browse All YPT Categories (${selectedCategoryId?.let { ExamCategoryCatalog.findById(it)?.groupTitle } ?: "School · Entrance · Uni · Govt"})",
+                            text = "Browse All Study Categories (${selectedCategoryId?.let { ExamCategoryCatalog.findById(it)?.groupTitle } ?: "School · Entrance · Uni · Govt"})",
                             color = FocusEmerald,
                             style = MaterialTheme.typography.labelLarge
                         )

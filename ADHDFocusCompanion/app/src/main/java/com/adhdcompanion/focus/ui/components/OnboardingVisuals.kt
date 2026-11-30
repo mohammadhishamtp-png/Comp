@@ -72,7 +72,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Green glowing Kairos mascot avatar + rounded speech bubble.
+ * Kairos glowing emblem + rounded speech bubble.
  */
 @Composable
 fun FocusMascotSpeechHeader(
@@ -80,64 +80,15 @@ fun FocusMascotSpeechHeader(
     accent: Color = FocusEmerald,
     modifier: Modifier = Modifier
 ) {
-    val pulse by rememberInfiniteTransition(label = "mascot_blink").animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "mascot_pulse"
-    )
-
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Surface(
-            shape = CircleShape,
-            color = AmoledSurface,
-            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-            modifier = Modifier.size(52.dp)
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val cx = size.width / 2f
-                val cy = size.height / 2f
-                val r = size.minDimension * 0.36f
-                // Ambient aura
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        listOf(accent.copy(alpha = 0.25f * pulse), Color.Transparent)
-                    ),
-                    radius = size.minDimension * 0.48f,
-                    center = Offset(cx, cy)
-                )
-                // Friendly cup/bot silhouette
-                drawRoundRect(
-                    brush = Brush.verticalGradient(listOf(accent, FocusCyan)),
-                    topLeft = Offset(cx - r, cy - r * 0.72f),
-                    size = Size(r * 2f, r * 1.55f),
-                    cornerRadius = CornerRadius(r * 0.8f, r * 0.8f)
-                )
-                // Eyes
-                val eyeOffsetX = r * 0.36f
-                val eyeY = cy - r * 0.05f
-                drawCircle(color = OnAmoled, radius = r * 0.22f, center = Offset(cx - eyeOffsetX, eyeY))
-                drawCircle(color = OnAmoled, radius = r * 0.22f, center = Offset(cx + eyeOffsetX, eyeY))
-                drawCircle(color = AmoledBlack, radius = r * 0.11f, center = Offset(cx - eyeOffsetX, eyeY))
-                drawCircle(color = AmoledBlack, radius = r * 0.11f, center = Offset(cx + eyeOffsetX, eyeY))
-                // Gentle smile
-                drawArc(
-                    color = AmoledBlack,
-                    startAngle = 20f,
-                    sweepAngle = 140f,
-                    useCenter = false,
-                    topLeft = Offset(cx - r * 0.25f, cy + r * 0.12f),
-                    size = Size(r * 0.5f, r * 0.28f),
-                    style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
-        }
+        KairosLogoBadge(
+            size = 56.dp,
+            animated = true,
+            contentDescription = "Kairos guide"
+        )
 
         Spacer(Modifier.width(10.dp))
 
@@ -331,7 +282,7 @@ fun DreamMountainParticleCanvas(
 }
 
 /**
- * Animated Emerald Hourglass + staircase + floating padlock particle illustration for reclaimed focus time.
+ * Animated Kairos prism emblem + orbiting focus particles + ascending steps for reclaimed focus time.
  */
 @Composable
 fun ReclaimedHourglassParticleCanvas(
@@ -339,7 +290,7 @@ fun ReclaimedHourglassParticleCanvas(
     dailyGoalHours: Int,
     modifier: Modifier = Modifier
 ) {
-    val twinkle by rememberInfiniteTransition(label = "hourglass_twinkle").animateFloat(
+    val twinkle by rememberInfiniteTransition(label = "kairos_reclaim_twinkle").animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(animation = tween(durationMillis = 3600, easing = LinearEasing)),
@@ -365,11 +316,9 @@ fun ReclaimedHourglassParticleCanvas(
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val cx = size.width / 2f
-                val cy = size.height * 0.48f
-                val halfW = 36.dp.toPx()
-                val halfH = 44.dp.toPx()
+                val cy = size.height * 0.44f
 
-                // Particle ring around hourglass
+                // Orbiting particle ring around Kairos emblem
                 val particleCount = 24
                 for (i in 0 until particleCount) {
                     val angle = (i.toFloat() / particleCount) * 2f * PI.toFloat() + twinkle * 0.25f
@@ -377,34 +326,15 @@ fun ReclaimedHourglassParticleCanvas(
                     val px = cx + cos(angle) * dist * 1.45f
                     val py = cy + sin(angle) * dist * 0.72f
                     val alpha = (0.3f + 0.55f * ((sin(twinkle + i) + 1f) / 2f)).coerceIn(0.15f, 0.9f)
+                    val particleColor = if (i % 3 == 0) FocusCyan else FocusEmerald
                     drawCircle(
-                        color = FocusEmerald.copy(alpha = alpha),
+                        color = particleColor.copy(alpha = alpha),
                         radius = if (i % 2 == 0) 2.2.dp.toPx() else 1.5.dp.toPx(),
                         center = Offset(px, py)
                     )
                 }
 
-                // Hourglass dot-matrix shape
-                val hgPath = Path().apply {
-                    moveTo(cx - halfW, cy - halfH)
-                    lineTo(cx + halfW, cy - halfH)
-                    lineTo(cx + 8.dp.toPx(), cy)
-                    lineTo(cx + halfW, cy + halfH)
-                    lineTo(cx - halfW, cy + halfH)
-                    lineTo(cx - 8.dp.toPx(), cy)
-                    close()
-                }
-                drawPath(
-                    path = hgPath,
-                    color = FocusEmerald.copy(alpha = 0.24f)
-                )
-                drawPath(
-                    path = hgPath,
-                    color = FocusEmerald,
-                    style = Stroke(width = 2.dp.toPx())
-                )
-
-                // Ascending steps beneath the hourglass
+                // Ascending steps beneath the Kairos emblem
                 val stepWidth = 22.dp.toPx()
                 val stepHeight = 8.dp.toPx()
                 for (s in 0 until 5) {
@@ -417,6 +347,20 @@ fun ReclaimedHourglassParticleCanvas(
                         cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
                     )
                 }
+            }
+
+            // Central Kairos animated emblem replacing the hourglass silhouette
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 26.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                KairosLogoBadge(
+                    size = 104.dp,
+                    animated = true,
+                    contentDescription = "Kairos focus shield emblem"
+                )
             }
 
             // Floating lock shields on left & right

@@ -9,6 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,13 +26,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,7 +62,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -73,6 +76,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.adhdcompanion.focus.R
 import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
 import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.di.AppContainer
@@ -633,7 +637,7 @@ private fun FocusLockShieldScreen(
     val isTamper = prompt.reason == FocusBlockerAccessibilityService.REASON_TAMPER
     var showPasswordExitDialog by remember { mutableStateOf(false) }
 
-    // Regain-style 3-second mindful breathing countdown
+    // Kairos 3-second mindful breathing countdown
     var breathSecondsRemaining by remember(prompt.packageName) { mutableIntStateOf(3) }
     LaunchedEffect(prompt.packageName) {
         while (breathSecondsRemaining > 0) {
@@ -669,7 +673,7 @@ private fun FocusLockShieldScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Regain Mindful Breathing Halo
+            // Kairos Mindful Breathing Halo
             Box(
                 modifier = Modifier.size(136.dp),
                 contentAlignment = Alignment.Center
@@ -682,7 +686,7 @@ private fun FocusLockShieldScreen(
                         style = Stroke(width = 1.dp.toPx())
                     )
                     drawCircle(
-                        color = FocusEmerald.copy(alpha = 0.14f),
+                        color = FocusEmerald.copy(alpha = 0.16f),
                         radius = (outerRadius - 8.dp.toPx()) * breathScale
                     )
                     drawArc(
@@ -697,12 +701,29 @@ private fun FocusLockShieldScreen(
                         style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
                     )
                 }
-                Icon(
-                    Icons.Filled.Shield,
-                    contentDescription = null,
-                    tint = FocusEmerald,
-                    modifier = Modifier.size(44.dp)
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xFF060A0D),
+                    border = BorderStroke(
+                        width = 0.85.dp,
+                        brush = Brush.linearGradient(
+                            listOf(FocusEmerald.copy(alpha = 0.55f), FocusCyan.copy(alpha = 0.45f))
+                        )
+                    ),
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clip(CircleShape)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_kairos_logo),
+                        contentDescription = "Kairos shield emblem",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(2.dp)
+                            .clip(CircleShape)
+                    )
+                }
             }
 
             Spacer(Modifier.height(10.dp))

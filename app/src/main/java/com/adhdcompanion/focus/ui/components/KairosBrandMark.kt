@@ -91,15 +91,18 @@ fun KairosLogoBadge(
             )
 
             // Architectural micro-dial tick ring around the emblem
-            val tickOuterR = maxR * 0.90f
+            val tickOuterR = maxR * 0.91f
+            val cardinalLen = maxR * 0.115f
+            val minorMajorLen = maxR * 0.068f
+            val microLen = maxR * 0.042f
             for (i in 0 until 36) {
                 val isCardinal = i % 9 == 0
                 val isMinorMajor = i % 3 == 0
                 val angleRad = (i * 10.0 - 90.0) * (PI / 180.0)
                 val innerR = when {
-                    isCardinal -> tickOuterR - 4.5.dp.toPx()
-                    isMinorMajor -> tickOuterR - 2.6.dp.toPx()
-                    else -> tickOuterR - 1.5.dp.toPx()
+                    isCardinal -> tickOuterR - cardinalLen
+                    isMinorMajor -> tickOuterR - minorMajorLen
+                    else -> tickOuterR - microLen
                 }
                 val start = Offset(
                     x = center.x + (innerR * cos(angleRad)).toFloat(),
@@ -111,13 +114,13 @@ fun KairosLogoBadge(
                 )
                 drawLine(
                     color = when {
-                        isCardinal -> FocusEmerald.copy(alpha = 0.85f)
-                        isMinorMajor -> FocusCyan.copy(alpha = 0.35f)
-                        else -> Color.White.copy(alpha = 0.12f)
+                        isCardinal -> FocusEmerald.copy(alpha = 0.88f)
+                        isMinorMajor -> FocusCyan.copy(alpha = 0.38f)
+                        else -> Color.White.copy(alpha = 0.14f)
                     },
                     start = start,
                     end = end,
-                    strokeWidth = if (isCardinal) 1.5.dp.toPx() else 0.85.dp.toPx(),
+                    strokeWidth = if (isCardinal) (maxR * 0.028f).coerceAtLeast(1.1f) else (maxR * 0.016f).coerceAtLeast(0.75f),
                     cap = StrokeCap.Round
                 )
             }
@@ -141,7 +144,7 @@ fun KairosLogoBadge(
                     width = this.size.width - ringPad * 2f,
                     height = this.size.height - ringPad * 2f
                 ),
-                style = Stroke(width = 1.35.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = (maxR * 0.024f).coerceAtLeast(1.1f), cap = StrokeCap.Round)
             )
         }
 
@@ -165,7 +168,7 @@ fun KairosLogoBadge(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(KairosObsidianBg)
-                    .padding(2.dp)
+                    .padding(if (size >= 80.dp) 2.dp else 1.dp)
                     .clip(CircleShape)
             )
         }
