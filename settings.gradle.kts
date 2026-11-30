@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "ADHDFocusCompanion"
+rootProject.name = "Kairos"
 include(":app")

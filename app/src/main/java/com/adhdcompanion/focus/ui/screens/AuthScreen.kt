@@ -3,14 +3,7 @@ package com.adhdcompanion.focus.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,18 +38,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.adhdcompanion.focus.data.remote.AuthManager
+import com.adhdcompanion.focus.ui.components.KairosLogoBadge
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
 import com.adhdcompanion.focus.ui.theme.AmoledOutlineSubtle
 import com.adhdcompanion.focus.ui.theme.AmoledSurface
@@ -86,17 +78,6 @@ fun AuthScreen(
         }
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "auth_ring_pulse")
-    val pulse by pulseTransition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
-    )
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -111,48 +92,34 @@ fun AuthScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Box(
-                modifier = Modifier.size(116.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val outerRadius = (size.minDimension / 2f) * pulse
-                    drawCircle(
-                        color = AmoledOutlineSubtle,
-                        radius = size.minDimension / 2f - 4.dp.toPx(),
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                    drawArc(
-                        brush = Brush.sweepGradient(listOf(FocusEmerald, FocusCyan, FocusEmerald)),
-                        startAngle = -90f,
-                        sweepAngle = 265f,
-                        useCenter = false,
-                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                    drawCircle(
-                        color = FocusEmerald.copy(alpha = 0.14f),
-                        radius = outerRadius * 0.56f
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(16.dp)
-                        .background(FocusEmerald, shape = androidx.compose.foundation.shape.CircleShape)
-                )
-            }
+            KairosLogoBadge(
+                size = 132.dp,
+                animated = true,
+                contentDescription = "Kairos logo"
+            )
 
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(22.dp))
 
             Text(
-                text = "Focus Companion",
-                style = MaterialTheme.typography.headlineLarge,
+                text = "Kairos",
+                style = MaterialTheme.typography.headlineLarge.copy(
+                    fontSize = 36.sp,
+                    letterSpacing = (-0.8).sp
+                ),
                 fontWeight = FontWeight.Bold,
                 color = OnAmoled,
                 textAlign = TextAlign.Center
             )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "PRECISION FOCUS · STUDY SHIELD · LIVE HALLS",
+                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.6.sp),
+                color = FocusEmerald,
+                textAlign = TextAlign.Center
+            )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Calm OLED study timer, app shield & live study halls.",
+                text = "Reclaim deep work with calm OLED timers, distraction guards, and silent study rooms.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = OnAmoledMuted,
                 textAlign = TextAlign.Center

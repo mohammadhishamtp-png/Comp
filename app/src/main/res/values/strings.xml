@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">Focus Companion</string>
-    <string name="accessibility_service_label">Focus Companion App Blocker</string>
-    <string name="accessibility_service_description">Detects when a blocked distracting app opens during your scheduled focus lock windows and gently redirects you back to Focus Companion. Also guards Focus Companion\'s own lock rules and App Info during active sessions.</string>
-    <string name="notification_blocker_label">Focus Notification Blocker</string>
+    <string name="app_name">Kairos</string>
+    <string name="accessibility_service_label">Kairos Focus Shield</string>
+    <string name="accessibility_service_description">Detects when a blocked distracting app opens during your scheduled focus lock windows and gently redirects you back to Kairos. Also guards Kairos\'s own lock rules and App Info during active sessions.</string>
+    <string name="notification_blocker_label">Kairos Notification Shield</string>
 </resources>

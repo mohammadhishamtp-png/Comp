@@ -156,7 +156,7 @@ class AlarmService : Service() {
 
         val notification = NotificationHelper.buildAlarmNotification(
             context = this,
-            title = "Focus Companion Alarm",
+            title = "Kairos Alarm",
             body = currentLabel,
             autoSpeak = shouldAutoSpeak,
             includeSnoozeAction = false

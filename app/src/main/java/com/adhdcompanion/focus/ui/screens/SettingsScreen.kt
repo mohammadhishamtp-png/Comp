@@ -88,6 +88,7 @@ import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.model.ExamCategoryCatalog
 import com.adhdcompanion.focus.ui.components.AmoledCard
 import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
+import com.adhdcompanion.focus.ui.components.KairosCompactMark
 import com.adhdcompanion.focus.ui.components.RotatingClockPicker
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
@@ -268,6 +269,54 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
+            // Brand Identity Header
+            AmoledCard(
+                containerColor = AmoledSurface,
+                borderColor = FocusEmerald.copy(alpha = 0.35f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        KairosCompactMark(size = 44.dp, cornerRadius = 12.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Kairos",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                text = "Deep Focus · Study Shield · v1.0.5",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = FocusEmeraldDim,
+                        border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = "EDITION",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = FocusEmerald,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
             // 0. Google Account & Cloud Sync
             AmoledCard(
                 containerColor = AmoledSurface,

@@ -322,7 +322,7 @@ fun FocusLockScreen(
                             )
                             Text(
                                 text = when {
-                                    isMalfunctioning -> "Toggle Focus Companion OFF -> ON in Accessibility"
+                                    isMalfunctioning -> "Toggle Kairos OFF -> ON in Accessibility"
                                     !state.isAccessibilityEnabled -> "Needed for App Lock, Shorts/Reels & YT Study Mode"
                                     eval.isBlockingActive && !noBlockAppsYet -> {
                                         val endText = eval.activeWindow?.let {
@@ -470,7 +470,7 @@ fun FocusLockScreen(
                                 isMalfunctioning ->
                                     "Accessibility toggle is ON, but Android unbound the service. Turn it OFF, wait 2s, then turn ON, and set Battery -> No restrictions."
                                 else ->
-                                    "1. Sideloaded on Android 13+: App Info -> ⋮ -> Allow restricted settings.\n2. Battery -> No restrictions & HyperOS background pop-up.\n3. Accessibility -> Downloaded apps -> Focus Companion ON."
+                                    "1. Sideloaded on Android 13+: App Info -> ⋮ -> Allow restricted settings.\n2. Battery -> No restrictions & HyperOS background pop-up.\n3. Accessibility -> Downloaded apps -> Kairos ON."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoledMuted
@@ -1870,7 +1870,7 @@ private fun PermissionSetupWizardDialog(
                 when (step) {
                     0 -> {
                         Text(
-                            "1. On Android 13+ sideloads: tap App Info -> ⋮ -> Allow restricted settings.\n2. Open Accessibility -> Downloaded apps -> turn Focus Companion ON.",
+                            "1. On Android 13+ sideloads: tap App Info -> ⋮ -> Allow restricted settings.\n2. Open Accessibility -> Downloaded apps -> turn Kairos ON.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoledMuted
                         )
@@ -1886,7 +1886,7 @@ private fun PermissionSetupWizardDialog(
                     }
                     1 -> {
                         Text(
-                            "Grant Usage Access so Focus Companion detects active apps reliably.\n\nOn Xiaomi / HyperOS: wait for the 10-second prompt, check \"I'm aware of the possible risks\", and tap OK.",
+                            "Grant Usage Access so Kairos detects active apps reliably.\n\nOn Xiaomi / HyperOS: wait for the 10-second prompt, check \"I'm aware of the possible risks\", and tap OK.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoledMuted
                         )
@@ -1912,7 +1912,7 @@ private fun PermissionSetupWizardDialog(
                     }
                     3 -> {
                         Text(
-                            "1. Turn ON Background Autostart for Focus Companion.\n2. Set App Info -> Battery Saver -> No restrictions so HyperOS never kills the Focus Shield.",
+                            "1. Turn ON Background Autostart for Kairos.\n2. Set App Info -> Battery Saver -> No restrictions so HyperOS never kills the Focus Shield.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoledMuted
                         )

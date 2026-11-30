@@ -1046,7 +1046,7 @@ fun TimerScreen(
                 UltraFocusSettingRow(
                     icon = Icons.Filled.DeleteOutline,
                     title = "Uninstall Protection",
-                    subtitle = "Cannot uninstall Focus Companion",
+                    subtitle = "Cannot uninstall Kairos",
                     checked = lockCfg.uninstallProtectionEnabled,
                     onCheckedChange = { container.focusLockManager.setUninstallProtectionEnabled(it) },
                     testTag = "ultra_focus_uninstall_switch"
@@ -1073,7 +1073,7 @@ fun TimerScreen(
                 UltraFocusSettingRow(
                     icon = Icons.Filled.Home,
                     title = "Block home screen",
-                    subtitle = "Keep Focus Companion in front while timer runs",
+                    subtitle = "Keep Kairos in front while timer runs",
                     checked = lockCfg.blockHomeScreenDuringFocus,
                     onCheckedChange = { container.focusLockManager.setBlockHomeScreenDuringFocus(it) },
                     testTag = "ultra_focus_home_switch"

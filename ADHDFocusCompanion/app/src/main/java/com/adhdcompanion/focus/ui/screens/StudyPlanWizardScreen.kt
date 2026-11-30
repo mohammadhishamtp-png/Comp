@@ -507,7 +507,7 @@ fun StudyPlanWizardScreen(
                     if (matchedCategory != null && matchedCategory.competitionHint.isNotBlank()) {
                         AmoledCard(containerColor = AmoledSurface, borderColor = FocusAmber.copy(alpha = 0.4f)) {
                             Text(
-                                text = "${matchedCategory.shortLabel}: ${matchedCategory.competitionHint}. Focus Companion guards your attention so every deep work sprint counts.",
+                                text = "${matchedCategory.shortLabel}: ${matchedCategory.competitionHint}. Kairos guards your attention so every deep work sprint counts.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnAmoled,
                                 modifier = Modifier.padding(14.dp)
@@ -581,7 +581,7 @@ fun StudyPlanWizardScreen(
                         color = FocusEmerald
                     )
                     Text(
-                        text = "Focus Companion blocks the apps that pull you down and turns reclaimed minutes into steady climb steps.",
+                        text = "Kairos blocks the apps that pull you down and turns reclaimed minutes into steady climb steps.",
                         style = MaterialTheme.typography.bodySmall,
                         color = OnAmoledMuted
                     )
@@ -761,7 +761,7 @@ fun StudyPlanWizardScreen(
                 8 -> {
                     SectionLabel("Permission Walkthrough")
                     Text(
-                        text = "Activate device shields for Focus Companion",
+                        text = "Activate device shields for Kairos",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = OnAmoled

@@ -72,7 +72,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Green glowing Focus Companion mascot avatar + rounded speech bubble.
+ * Green glowing Kairos mascot avatar + rounded speech bubble.
  */
 @Composable
 fun FocusMascotSpeechHeader(
@@ -468,7 +468,7 @@ fun ReclaimedHourglassParticleCanvas(
 }
 
 /**
- * Miniature HyperOS / Android Usage Access Risk confirmation diagram (rebranded cleanly to Focus Companion).
+ * Miniature HyperOS / Android Usage Access Risk confirmation diagram (Kairos).
  */
 @Composable
 fun UsageAccessRiskDiagramCard(modifier: Modifier = Modifier) {
@@ -562,7 +562,7 @@ fun UsageAccessRiskDiagramCard(modifier: Modifier = Modifier) {
                 }
             }
             Text(
-                text = "1. Select Focus Companion -> Allow Usage Access\n2. Tick 'I'm aware of the possible risks' if prompted -> Tap OK",
+                text = "1. Select Kairos -> Allow Usage Access\n2. Tick 'I'm aware of the possible risks' if prompted -> Tap OK",
                 style = MaterialTheme.typography.bodySmall,
                 color = OnAmoledMuted
             )
@@ -571,7 +571,7 @@ fun UsageAccessRiskDiagramCard(modifier: Modifier = Modifier) {
 }
 
 /**
- * Miniature Background Autostart diagram (rebranded cleanly to Focus Companion).
+ * Miniature Background Autostart diagram (Kairos).
  */
 @Composable
 fun BackgroundAutostartDiagramCard(modifier: Modifier = Modifier) {
@@ -608,23 +608,10 @@ fun BackgroundAutostartDiagramCard(modifier: Modifier = Modifier) {
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(FocusEmerald.copy(alpha = 0.2f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(FocusEmerald)
-                            )
-                        }
+                        KairosCompactMark(size = 28.dp, cornerRadius = 8.dp)
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "Focus Companion",
+                            text = "Kairos",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = OnAmoled
@@ -645,7 +632,7 @@ fun BackgroundAutostartDiagramCard(modifier: Modifier = Modifier) {
                 }
             }
             Text(
-                text = "1. Turn ON Autostart / Unrestricted Battery for Focus Companion\n2. Return here so Study Mode & Alarms never get killed by MIUI/HyperOS",
+                text = "1. Turn ON Autostart / Unrestricted Battery for Kairos\n2. Return here so Study Mode & Alarms never get killed by MIUI/HyperOS",
                 style = MaterialTheme.typography.bodySmall,
                 color = OnAmoledMuted
             )

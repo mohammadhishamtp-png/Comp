@@ -257,7 +257,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             lastForegroundPackage = rootPkg
         }
 
-        // Critical safety: NEVER keep an accessibility shield overlay over Focus Companion itself (unless testing)
+        // Critical safety: NEVER keep an accessibility shield overlay over Kairos itself (unless testing)
         if (rootPkg == packageName || isMainActivityResumed) {
             if (overlayView != null && activeShieldReason != REASON_TEST_SHIELD) {
                 removeOverlay()
@@ -1175,13 +1175,13 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
                     isTest -> "Your accessibility shield overlay rendered properly on this device. Tap either button below to dismiss."
                     isYtNonStudy -> endText
                     isBrowserNonStudy -> endText
-                    isTamper -> "App Info, Uninstall, and Accessibility Settings are guarded during $windowName (active until $endText). Start the cooldown timer inside Focus Companion if you genuinely need to change rules."
+                    isTamper -> "App Info, Uninstall, and Accessibility Settings are guarded during $windowName (active until $endText). Start the cooldown timer inside Kairos if you genuinely need to change rules."
                     else -> "$windowName is active until $endText.\nTake one slow breath — no shame, just a gentle redirect back to your current step."
                 }
                 val primaryLabel = when {
                     isTest -> "Close Test Shield"
                     isStudyFilter -> "Got Focus · Return to App"
-                    else -> "Return to Focus Companion"
+                    else -> "Return to Kairos"
                 }
                 val secondaryLabel = when {
                     isTest -> "Done"
