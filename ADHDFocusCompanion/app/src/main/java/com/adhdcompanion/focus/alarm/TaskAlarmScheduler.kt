@@ -115,7 +115,7 @@ class TaskAlarmScheduler(private val context: Context) {
         val nowMillis = System.currentTimeMillis()
         val zone = ZoneId.systemDefault()
 
-        val candidateEpochs = listOf(today, today + 1L)
+        val candidateEpochs = (0L..6L).map { today + it }
         val scheduledIds = mutableSetOf<Long>()
 
         for (epoch in candidateEpochs) {

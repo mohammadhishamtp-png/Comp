@@ -9,6 +9,7 @@ import com.adhdcompanion.focus.blocker.FocusBlockerController
 import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
+import com.adhdcompanion.focus.data.calendar.GoogleCalendarSyncManager
 import com.adhdcompanion.focus.data.local.AppDatabase
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.adhdcompanion.focus.data.remote.AuthManager
@@ -28,6 +29,10 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     val prefs: SecurePrefsManager by lazy { SecurePrefsManager(appContext) }
+
+    val googleCalendarSyncManager: GoogleCalendarSyncManager by lazy {
+        GoogleCalendarSyncManager(appContext, prefs)
+    }
 
     val firestore: FirebaseFirestore by lazy {
         val dbId = appContext.getString(R.string.firestore_database_id)

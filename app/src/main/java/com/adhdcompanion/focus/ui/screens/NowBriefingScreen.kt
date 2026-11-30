@@ -63,6 +63,10 @@ import com.adhdcompanion.focus.model.DayBlock
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.viewmodel.NowViewModel
 import com.adhdcompanion.focus.ui.viewmodel.ViewModelFactories
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
@@ -381,6 +385,60 @@ fun NowBriefingScreen(
                     }
                 )
                 Spacer(Modifier.height(8.dp))
+            }
+        }
+
+        if (state.hasCalendarPermission && state.todayCalendarEvents.isNotEmpty()) {
+            Spacer(Modifier.height(20.dp))
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.CalendarToday,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "On Google Calendar Today (${state.todayCalendarEvents.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            "Import in Planner",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable(onClick = onOpenPlanner)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val zone = ZoneId.systemDefault()
+                    val fmt = DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())
+                    state.todayCalendarEvents.take(4).forEach { ev ->
+                        val startText = if (ev.allDay) {
+                            "All day"
+                        } else {
+                            LocalDateTime.ofInstant(Instant.ofEpochMilli(ev.startMillis), zone).format(fmt)
+                        }
+                        Text(
+                            text = "$startText · ${ev.title}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
+                }
             }
         }
 

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Celebration
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -72,6 +73,7 @@ import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.model.StudyGroupMember
 import com.adhdcompanion.focus.model.StudyMemberStatus
 import com.adhdcompanion.focus.ui.components.AmoledCard
+import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.components.formatMinutesReadable
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
@@ -99,6 +101,14 @@ fun GroupsScreen(container: AppContainer) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showJoinDialog by remember { mutableStateOf(false) }
     var showNameDialog by remember { mutableStateOf(false) }
+    var showCategorySheet by remember { mutableStateOf(false) }
+    var activeCategoryLabel by remember {
+        mutableStateOf(
+            container.prefs.studyCategoryLabel
+                ?: container.prefs.onboardingExamDream?.takeIf { it.isNotBlank() }
+                ?: "Select Category"
+        )
+    }
     var copiedCode by remember { mutableStateOf(false) }
 
     LaunchedEffect(copiedCode) {
@@ -201,7 +211,37 @@ fun GroupsScreen(container: AppContainer) {
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Active YPT Study Category Track Chip
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = AmoledSurface,
+            border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { showCategorySheet = true }
+                .testTag("groups_category_picker_card")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.Category, contentDescription = null, tint = FocusEmerald, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text("Exam / Study Category", style = MaterialTheme.typography.labelSmall, color = OnAmoledMuted)
+                        Text(activeCategoryLabel, style = MaterialTheme.typography.titleSmall, color = OnAmoled)
+                    }
+                }
+                Text("Change", style = MaterialTheme.typography.labelMedium, color = FocusEmerald, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -606,7 +646,9 @@ fun GroupsScreen(container: AppContainer) {
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.createRoom(name, desc, goalHours * 60)
+                        val catPrefix = container.prefs.studyCategoryLabel?.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+                        val taggedDesc = "$catPrefix${desc.trim()}".trim()
+                        viewModel.createRoom(name, taggedDesc, goalHours * 60)
                         showCreateDialog = false
                     },
                     enabled = name.isNotBlank()
@@ -641,6 +683,16 @@ fun GroupsScreen(container: AppContainer) {
             },
             dismissButton = {
                 TextButton(onClick = { showNameDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showCategorySheet) {
+        ExamCategoryPickerSheet(
+            prefs = container.prefs,
+            onDismiss = { showCategorySheet = false },
+            onCategorySelected = { opt ->
+                activeCategoryLabel = opt.shortLabel
             }
         )
     }

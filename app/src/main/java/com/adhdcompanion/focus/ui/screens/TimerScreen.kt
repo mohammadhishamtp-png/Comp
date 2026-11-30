@@ -37,10 +37,12 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayDisabled
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
@@ -1024,6 +1026,24 @@ fun TimerScreen(
                 )
 
                 UltraFocusSettingRow(
+                    icon = Icons.Filled.PlayDisabled,
+                    title = "Block Shorts & Reels",
+                    subtitle = "Auto-exit YouTube Shorts & Instagram Reels",
+                    checked = lockCfg.blockShortsAndReels,
+                    onCheckedChange = { container.focusLockManager.setBlockShortsAndReels(it) },
+                    testTag = "ultra_focus_shorts_switch"
+                )
+
+                UltraFocusSettingRow(
+                    icon = Icons.Filled.Language,
+                    title = "Browser Study Mode",
+                    subtitle = "Allow only your study websites & search",
+                    checked = lockCfg.browserStudyModeEnabled,
+                    onCheckedChange = { container.focusLockManager.setBrowserStudyModeEnabled(it) },
+                    testTag = "ultra_focus_browser_study_switch"
+                )
+
+                UltraFocusSettingRow(
                     icon = Icons.Filled.DeleteOutline,
                     title = "Uninstall Protection",
                     subtitle = "Cannot uninstall Focus Companion",
@@ -1058,6 +1078,23 @@ fun TimerScreen(
                     onCheckedChange = { container.focusLockManager.setBlockHomeScreenDuringFocus(it) },
                     testTag = "ultra_focus_home_switch"
                 )
+
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = {
+                        showUltraFocusSheet = false
+                        onOpenShield()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ultra_focus_open_shield_button")
+                ) {
+                    Icon(Icons.Filled.Shield, contentDescription = null, tint = FocusEmerald, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Manage Channels, Sites & App List", color = FocusEmerald, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

@@ -73,6 +73,24 @@ class BlockRepository(
         runCatching { cloudSync.pushBlocks(dayEpoch, blocks) }
     }
 
+    suspend fun appendDayBlocks(blocks: List<DayBlock>, dayEpoch: Long = todayEpoch()): List<DayBlock> {
+        if (blocks.isEmpty()) return emptyList()
+        val savedList = withContext(Dispatchers.IO) {
+            val ids = dao.insertAll(blocks.map { it.toEntity(dayEpoch) })
+            blocks.zip(ids).map { (b, id) -> b.copy(id = id) }
+        }
+        runCatching {
+            savedList.forEach { block ->
+                if (!block.isCompleted && block.id > 0L) {
+                    taskAlarmScheduler?.scheduleTask(block, dayEpoch)
+                }
+            }
+        }
+        val allForDay = getBlocksForDay(dayEpoch)
+        runCatching { cloudSync.pushBlocks(dayEpoch, allForDay) }
+        return savedList
+    }
+
     suspend fun upsertBlock(block: DayBlock, dayEpoch: Long = todayEpoch()): Long {
         val savedId = withContext(Dispatchers.IO) {
             if (block.id == 0L) {
@@ -90,6 +108,7 @@ class BlockRepository(
                 taskAlarmScheduler?.scheduleTask(savedBlock, dayEpoch)
             }
         }
+        runCatching { cloudSync.pushBlocks(dayEpoch, getBlocksForDay(dayEpoch)) }
         return savedId
     }
 

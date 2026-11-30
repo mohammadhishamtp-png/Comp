@@ -31,8 +31,9 @@ class FirestoreStudySyncRepository(
             val uid = currentUid() ?: return@withContext Result.success(Unit)
             val col = firestore.collection("users").document(uid).collection("blocks")
             try {
-                blocks.forEach { block ->
-                    val docId = "day_${dayEpoch}_${block.startMinuteOfDay}_${block.title.hashCode()}"
+                blocks.forEachIndexed { index, block ->
+                    val normTitle = block.title.trim().lowercase().replace(Regex("\\s+"), "_")
+                    val docId = "day_${dayEpoch}_${block.startMinuteOfDay}_${index}_${normTitle.hashCode()}"
                     val payload = mapOf(
                         "userId" to uid,
                         "dayEpoch" to dayEpoch,

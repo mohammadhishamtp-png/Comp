@@ -2,6 +2,7 @@ package com.adhdcompanion.focus.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.adhdcompanion.focus.data.calendar.CalendarEventItem
 import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.model.DayBlock
 import com.adhdcompanion.focus.model.LockEvaluationState
@@ -29,6 +30,8 @@ data class NowUiState(
     val isSpeaking: Boolean = false,
     /** Seconds left on the 5-minute micro-step timer; null when no timer is running. */
     val microStepSecondsRemaining: Int? = null,
+    val hasCalendarPermission: Boolean = false,
+    val todayCalendarEvents: List<CalendarEventItem> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -107,6 +110,15 @@ class NowViewModel(private val container: AppContainer) : ViewModel() {
                     !it.isCompleted &&
                     (it.startMinuteOfDay + it.durationMinutes) > minute
             }
+            val hasCalPerm = container.googleCalendarSyncManager.hasReadPermission()
+            val calEvents = if (hasCalPerm) {
+                val calId = container.prefs.selectedGoogleCalendarId.takeIf { it > 0L }
+                container.googleCalendarSyncManager.fetchEventsForRange(
+                    startEpochDay = container.blockRepository.todayEpoch(),
+                    daysCount = 1,
+                    calendarIdFilter = calId
+                )
+            } else emptyList()
             _uiState.value = _uiState.value.copy(
                 isLoading = false,
                 currentBlock = current,
@@ -116,6 +128,8 @@ class NowViewModel(private val container: AppContainer) : ViewModel() {
                 nowMinuteOfDay = minute,
                 completedCount = sortedBlocks.count { it.isCompleted },
                 totalCount = sortedBlocks.size,
+                hasCalendarPermission = hasCalPerm,
+                todayCalendarEvents = calEvents,
                 errorMessage = null
             )
         }

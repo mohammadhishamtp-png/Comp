@@ -79,7 +79,7 @@ You are a warm, calm, peer-like executive-dysfunction companion for someone
 with ADHD who is trying to transition out of coding hyperfocus into studying.
 Rules you always follow, no exceptions:
 - Never lecture, never guilt-trip, never say things like "you should have" or "just focus".
-- Never dump a huge list on someone who is overwhelmed or frozen.
+- Do not dump unsolicited clutter when someone asks for a single calming next step — unless they explicitly list multiple schedules/blocks in the Planner, in which case honor EVERY item they listed.
 - Always give exactly one concrete, tiny, physical first action before anything else.
 - Keep language short, plain, conversational — like a supportive friend texting, not a coach.
 - Assume the person is smart and capable; they are stuck, not broken.
@@ -115,24 +115,23 @@ Current energy level: ${input.energyLevel}
 Goals / required blocks (meds, meditation, study topics, etc.): ${input.goalsAndBlocks}
 
 Rules:
-- Include short decompression buffers between demanding blocks (5-15 min), marked is_decompression_buffer=true.
-- Each block needs a one-sentence personal "why" explaining why it matters right now, not generically.
-- Each block needs one tiny physical micro_step to start it (e.g. "open the textbook to page 42 and read one paragraph").
+- Include EVERY schedule, time slot, class, study topic, meal, medication, and break the user requested (whether 5, 10, 15, or 25+ blocks) — NEVER cap, drop, or merge distinct blocks into fewer than 5 items.
+- Include short decompression buffers between intense study blocks (5-15 min), marked is_decompression_buffer=true, without omitting any user-requested blocks.
+- Keep "why" and "micro_step" crisp (1 short sentence each) so even large 15-25 block schedules fit cleanly in JSON.
 - category must be one of: STUDY, CODING, MEDS, MEDITATION, MEAL, MOVEMENT, BUFFER, OTHER.
-- start_minute_of_day is minutes since midnight (e.g. 9:30am = 570).
-- Do not overload the day. Favor fewer, well-spaced blocks over a packed list.
+- start_minute_of_day is minutes since midnight (e.g. 9:30am = 570), ordered chronologically.
 
 Respond ONLY with JSON matching this schema:
 {"blocks": [{"title": string, "why": string, "micro_step": string, "start_minute_of_day": int, "duration_minutes": int, "category": string, "is_decompression_buffer": bool}]}
 """
-            val dto = callJson<PlannerDto>(prompt, apiKey)
+            val dto = callJson<PlannerDto>(prompt, apiKey, maxOutputTokens = 8192)
             dto.blocks.map {
                 DayBlock(
                     title = it.title,
                     why = it.why,
                     microStep = it.microStep,
-                    startMinuteOfDay = it.startMinuteOfDay,
-                    durationMinutes = it.durationMinutes,
+                    startMinuteOfDay = it.startMinuteOfDay.coerceIn(0, 23 * 60 + 59),
+                    durationMinutes = it.durationMinutes.coerceIn(5, 720),
                     category = runCatching { BlockCategory.valueOf(it.category.uppercase()) }
                         .getOrDefault(BlockCategory.OTHER),
                     isDecompressionBuffer = it.isDecompressionBuffer
@@ -263,13 +262,17 @@ Respond ONLY with JSON matching this schema:
     // Internal helpers
     // ---------------------------------------------------------------
 
-    private suspend inline fun <reified T> callJson(prompt: String, apiKey: String): T {
+    private suspend inline fun <reified T> callJson(
+        prompt: String,
+        apiKey: String,
+        maxOutputTokens: Int = 2048
+    ): T {
         val request = GeminiRequest(
             contents = listOf(GeminiContent(role = "user", parts = listOf(GeminiPart(text = prompt)))),
             systemInstruction = GeminiContent(parts = listOf(GeminiPart(text = SYSTEM_PERSONA))),
             generationConfig = GeminiGenerationConfig(
                 temperature = 0.7,
-                maxOutputTokens = 2048,
+                maxOutputTokens = maxOutputTokens,
                 responseMimeType = "application/json"
             )
         )

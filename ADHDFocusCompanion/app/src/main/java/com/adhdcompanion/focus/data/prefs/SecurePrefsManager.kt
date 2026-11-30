@@ -87,6 +87,14 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getString(KEY_ONBOARDING_EXAM_DREAM, null)
         set(value) = prefs.edit().putString(KEY_ONBOARDING_EXAM_DREAM, value).apply()
 
+    var onboardingLifeDream: String?
+        get() = prefs.getString(KEY_ONBOARDING_LIFE_DREAM, null)
+        set(value) = prefs.edit().putString(KEY_ONBOARDING_LIFE_DREAM, value).apply()
+
+    var onboardingStudyFrequency: String?
+        get() = prefs.getString(KEY_ONBOARDING_STUDY_FREQ, null)
+        set(value) = prefs.edit().putString(KEY_ONBOARDING_STUDY_FREQ, value).apply()
+
     var onboardingDailyHours: Int
         get() = prefs.getInt(KEY_ONBOARDING_DAILY_HOURS, 4).coerceIn(1, 16)
         set(value) = prefs.edit().putInt(KEY_ONBOARDING_DAILY_HOURS, value.coerceIn(1, 16)).apply()
@@ -94,6 +102,30 @@ class SecurePrefsManager(context: Context) {
     var onboardingScreenTimeHours: Int
         get() = prefs.getInt(KEY_ONBOARDING_SCREEN_HOURS, 6).coerceIn(1, 18)
         set(value) = prefs.edit().putInt(KEY_ONBOARDING_SCREEN_HOURS, value.coerceIn(1, 18)).apply()
+
+    var studyCategoryId: String?
+        get() = prefs.getString(KEY_STUDY_CATEGORY_ID, null)
+        set(value) = prefs.edit().putString(KEY_STUDY_CATEGORY_ID, value).apply()
+
+    var studyCategoryLabel: String?
+        get() = prefs.getString(KEY_STUDY_CATEGORY_LABEL, null)
+        set(value) = prefs.edit().putString(KEY_STUDY_CATEGORY_LABEL, value).apply()
+
+    var studyCategoryUpdatedAtMillis: Long
+        get() = prefs.getLong(KEY_STUDY_CATEGORY_UPDATED_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_STUDY_CATEGORY_UPDATED_AT, value).apply()
+
+    var selectedGoogleCalendarId: Long
+        get() = prefs.getLong(KEY_SELECTED_CALENDAR_ID, -1L)
+        set(value) = prefs.edit().putLong(KEY_SELECTED_CALENDAR_ID, value).apply()
+
+    var selectedGoogleCalendarName: String?
+        get() = prefs.getString(KEY_SELECTED_CALENDAR_NAME, null)
+        set(value) = prefs.edit().putString(KEY_SELECTED_CALENDAR_NAME, value).apply()
+
+    var autoSyncPlannerToCalendar: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SYNC_CALENDAR, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_SYNC_CALENDAR, value).apply()
 
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
@@ -112,8 +144,16 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_VOICE_PREF = "voice_preference"
         private const val KEY_STUDY_PLAN_WIZARD_DONE = "study_plan_wizard_done"
         private const val KEY_ONBOARDING_EXAM_DREAM = "onboarding_exam_dream"
+        private const val KEY_ONBOARDING_LIFE_DREAM = "onboarding_life_dream"
+        private const val KEY_ONBOARDING_STUDY_FREQ = "onboarding_study_freq"
         private const val KEY_ONBOARDING_DAILY_HOURS = "onboarding_daily_hours"
         private const val KEY_ONBOARDING_SCREEN_HOURS = "onboarding_screen_hours"
+        private const val KEY_STUDY_CATEGORY_ID = "study_category_id"
+        private const val KEY_STUDY_CATEGORY_LABEL = "study_category_label"
+        private const val KEY_STUDY_CATEGORY_UPDATED_AT = "study_category_updated_at"
+        private const val KEY_SELECTED_CALENDAR_ID = "selected_google_calendar_id"
+        private const val KEY_SELECTED_CALENDAR_NAME = "selected_google_calendar_name"
+        private const val KEY_AUTO_SYNC_CALENDAR = "auto_sync_planner_to_calendar"
 
         const val VOICE_GEMINI_WITH_FALLBACK = "gemini_with_fallback"
         const val VOICE_ANDROID_ONLY = "android_only"

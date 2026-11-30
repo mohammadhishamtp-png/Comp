@@ -33,6 +33,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.FolderOpen
@@ -80,9 +82,12 @@ import com.adhdcompanion.focus.alarm.AlarmScheduler
 import com.adhdcompanion.focus.alarm.AlarmService
 import com.adhdcompanion.focus.alarm.TtsAvailabilityStatus
 import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
+import com.adhdcompanion.focus.data.calendar.CalendarAccountInfo
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.model.ExamCategoryCatalog
 import com.adhdcompanion.focus.ui.components.AmoledCard
+import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
 import com.adhdcompanion.focus.ui.components.RotatingClockPicker
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
@@ -92,6 +97,7 @@ import com.adhdcompanion.focus.ui.theme.AmoledSurface
 import com.adhdcompanion.focus.ui.theme.AmoledSurfaceElevated
 import com.adhdcompanion.focus.ui.theme.FocusCoral
 import com.adhdcompanion.focus.ui.theme.FocusCoralContainer
+import com.adhdcompanion.focus.ui.theme.FocusCyan
 import com.adhdcompanion.focus.ui.theme.FocusEmerald
 import com.adhdcompanion.focus.ui.theme.FocusEmeraldDim
 import com.adhdcompanion.focus.ui.theme.OnAmoled
@@ -144,9 +150,44 @@ fun SettingsScreen(
     var savedMessage by remember { mutableStateOf<String?>(null) }
     var isSigningOut by remember { mutableStateOf(false) }
 
+    var showCategorySheet by remember { mutableStateOf(false) }
+    var categoryLabel by remember {
+        mutableStateOf(
+            prefs.studyCategoryLabel
+                ?: prefs.onboardingExamDream?.takeIf { it.isNotBlank() }
+                ?: "Not selected"
+        )
+    }
+    var hasCalendarPerm by remember {
+        mutableStateOf(container.googleCalendarSyncManager.hasCalendarPermissions())
+    }
+    var calendarAccounts by remember { mutableStateOf<List<CalendarAccountInfo>>(emptyList()) }
+    var selectedCalName by remember { mutableStateOf(prefs.selectedGoogleCalendarName ?: "Not connected") }
+    var autoSyncCal by remember { mutableStateOf(prefs.autoSyncPlannerToCalendar) }
+
+    val calendarPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasCalendarPerm = container.googleCalendarSyncManager.hasCalendarPermissions()
+        scope.launch {
+            if (container.googleCalendarSyncManager.hasReadPermission()) {
+                calendarAccounts = container.googleCalendarSyncManager.getAvailableCalendars()
+                val preferred = container.googleCalendarSyncManager.resolvePreferredCalendar()
+                selectedCalName = preferred?.let { "${it.displayName} (${it.accountName})" } ?: "Device Calendar"
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         AlarmService.checkTtsAvailability(context) { status ->
             ttsStatus = status
+        }
+        if (container.googleCalendarSyncManager.hasReadPermission()) {
+            calendarAccounts = container.googleCalendarSyncManager.getAvailableCalendars()
+            val preferred = container.googleCalendarSyncManager.resolvePreferredCalendar()
+            if (preferred != null) {
+                selectedCalName = "${preferred.displayName} (${preferred.accountName})"
+            }
         }
     }
 
@@ -410,6 +451,115 @@ fun SettingsScreen(
                         contentDescription = null,
                         tint = OnAmoledMuted
                     )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // 1c. YPT Study Category Card
+            val categoryCooldownHours = ExamCategoryCatalog.remainingCooldownHours(prefs.studyCategoryUpdatedAtMillis)
+            AmoledCard(
+                containerColor = AmoledSurface,
+                borderColor = AmoledOutlineSubtle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showCategorySheet = true }
+                    .testTag("settings_study_category_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Filled.Category, contentDescription = null, tint = FocusEmerald)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Exam & Study Category",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmoled
+                        )
+                        Text(
+                            text = if (categoryCooldownHours > 0) {
+                                "$categoryLabel · Locked for ${categoryCooldownHours}h"
+                            } else {
+                                "$categoryLabel · Tap to choose School / Entrance / Uni / Govt"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                    }
+                    Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = OnAmoledMuted)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // 1d. Google Calendar Sync Settings Card
+            AmoledCard(
+                containerColor = AmoledSurface,
+                borderColor = if (hasCalendarPerm) FocusCyan.copy(alpha = 0.45f) else AmoledOutlineSubtle,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.CalendarMonth, contentDescription = null, tint = FocusCyan)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Google Calendar Integration",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                text = if (hasCalendarPerm) selectedCalName else "Sync schedules & Exam D-Days two-way",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (!hasCalendarPerm) {
+                        OutlinedButton(
+                            onClick = {
+                                calendarPermLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_CALENDAR,
+                                        Manifest.permission.WRITE_CALENDAR
+                                    )
+                                )
+                            },
+                            border = BorderStroke(0.75.dp, FocusCyan.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth().testTag("settings_connect_calendar_button")
+                        ) {
+                            Text("Grant Google Calendar Permission", color = FocusCyan)
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Auto-sync new schedules", style = MaterialTheme.typography.bodySmall, color = OnAmoled)
+                            Switch(
+                                checked = autoSyncCal,
+                                onCheckedChange = {
+                                    autoSyncCal = it
+                                    prefs.autoSyncPlannerToCalendar = it
+                                },
+                                modifier = Modifier.testTag("settings_calendar_autosync_switch")
+                            )
+                        }
+                        if (calendarAccounts.size > 1) {
+                            Text(
+                                "Detected ${calendarAccounts.size} device calendars (switch anytime in Planner).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                    }
                 }
             }
 
@@ -713,6 +863,16 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(40.dp))
         }
+    }
+
+    if (showCategorySheet) {
+        ExamCategoryPickerSheet(
+            prefs = prefs,
+            onDismiss = { showCategorySheet = false },
+            onCategorySelected = { opt ->
+                categoryLabel = opt.shortLabel
+            }
+        )
     }
 }
 

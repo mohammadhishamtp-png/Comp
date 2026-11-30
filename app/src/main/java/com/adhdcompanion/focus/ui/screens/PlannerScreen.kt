@@ -1,7 +1,12 @@
 package com.adhdcompanion.focus.ui.screens
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +27,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
@@ -36,6 +46,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,12 +54,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimeInput
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,11 +74,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.adhdcompanion.focus.alarm.TaskAlarmScheduler
 import com.adhdcompanion.focus.di.AppContainer
@@ -78,21 +96,27 @@ import com.adhdcompanion.focus.ui.components.SegmentedModeBar
 import com.adhdcompanion.focus.ui.components.TenMinuteTimelineCard
 import com.adhdcompanion.focus.ui.components.formatMinutesReadable
 import com.adhdcompanion.focus.ui.theme.AmoledBlack
+import com.adhdcompanion.focus.ui.theme.AmoledOutline
 import com.adhdcompanion.focus.ui.theme.AmoledOutlineSubtle
 import com.adhdcompanion.focus.ui.theme.AmoledSurface
 import com.adhdcompanion.focus.ui.theme.AmoledSurfaceElevated
 import com.adhdcompanion.focus.ui.theme.AmoledSurfaceHigh
 import com.adhdcompanion.focus.ui.theme.FocusAmber
 import com.adhdcompanion.focus.ui.theme.FocusCoral
+import com.adhdcompanion.focus.ui.theme.FocusCyan
 import com.adhdcompanion.focus.ui.theme.FocusEmerald
+import com.adhdcompanion.focus.ui.theme.FocusEmeraldDim
 import com.adhdcompanion.focus.ui.theme.OnAmoled
 import com.adhdcompanion.focus.ui.theme.OnAmoledMuted
 import com.adhdcompanion.focus.ui.theme.OnAmoledSubtle
 import com.adhdcompanion.focus.ui.theme.TabularStatStyle
 import com.adhdcompanion.focus.ui.viewmodel.PlannerViewModel
 import com.adhdcompanion.focus.ui.viewmodel.ViewModelFactories
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
 
@@ -104,6 +128,7 @@ fun PlannerScreen(
 ) {
     val viewModel = viewModel<PlannerViewModel>(factory = ViewModelFactories.planner(container))
     val state by viewModel.uiState.collectAsState()
+    val selectedDayEpoch by viewModel.selectedDayEpoch.collectAsState()
     val blocks by viewModel.todaysBlocks.collectAsState()
     val subjects by viewModel.subjects.collectAsState()
     val timelineCells by viewModel.timelineCells.collectAsState()
@@ -112,18 +137,50 @@ fun PlannerScreen(
     val examGoals by viewModel.examGoals.collectAsState()
 
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val todayEpoch = remember { LocalDate.now(ZoneId.systemDefault()).toEpochDay() }
     val canScheduleExact = remember(container) {
         container.taskAlarmScheduler.canScheduleExactAlarms()
     }
 
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Timeline & Tasks, 1 = AI Voice Alarms
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshCalendarState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshCalendarState()
+    }
+
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Timeline & Tasks, 1 = AI Schedules & Calendar
     var editingBlock by remember { mutableStateOf<DayBlock?>(null) }
     var showBlockDialog by remember { mutableStateOf(false) }
+    var dialogBatchNonce by remember { mutableIntStateOf(0) }
+    var suggestedStartMinute by remember { mutableIntStateOf(9 * 60) }
     var showTodoDialog by remember { mutableStateOf(false) }
     var showGoalDialog by remember { mutableStateOf(false) }
+    var replaceExistingOnGenerate by remember { mutableStateOf(false) }
 
     val studiedMinutesToday = remember(todaysSessions) {
         todaysSessions.sumOf { it.durationSeconds } / 60
+    }
+
+    val nextSuggestedSlot = remember(blocks) {
+        val lastEnd = blocks.maxOfOrNull { it.startMinuteOfDay + it.durationMinutes }
+        if (lastEnd != null) {
+            (lastEnd + 5).coerceIn(0, 23 * 60 + 45)
+        } else {
+            val cal = Calendar.getInstance()
+            val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            (((nowMin + 4) / 5) * 5).coerceIn(0, 23 * 60 + 45)
+        }
     }
 
     Column(
@@ -146,7 +203,7 @@ fun PlannerScreen(
                     color = OnAmoled
                 )
                 Text(
-                    text = "10-minute blocks, subject checklist & exact voice alarms",
+                    text = "Unlimited daily schedules, voice alarms & Google Calendar sync",
                     style = MaterialTheme.typography.bodySmall,
                     color = OnAmoledMuted
                 )
@@ -163,12 +220,50 @@ fun PlannerScreen(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
+
+        // Multi-day selector pills (Today .. +6 days)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val dayFormatter = remember { DateTimeFormatter.ofPattern("EEE d", Locale.getDefault()) }
+            (0L..6L).forEach { offset ->
+                val epoch = todayEpoch + offset
+                val label = when (offset) {
+                    0L -> "Today"
+                    1L -> "Tomorrow"
+                    else -> LocalDate.ofEpochDay(epoch).format(dayFormatter)
+                }
+                val selected = selectedDayEpoch == epoch
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) FocusEmeraldDim else AmoledSurface,
+                    border = BorderStroke(0.75.dp, if (selected) FocusEmerald else AmoledOutlineSubtle),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { viewModel.selectDayEpoch(epoch) }
+                        .testTag("planner_day_chip_$offset")
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) FocusEmerald else OnAmoledMuted,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         SegmentedModeBar(
             options = listOf(
                 "Timeline & Tasks",
-                if (blocks.isNotEmpty()) "Voice Alarms (${blocks.size})" else "AI Voice Alarms"
+                if (blocks.isNotEmpty()) "Schedules (${blocks.size})" else "AI Schedules & Cal"
             ),
             selectedIndex = activeTab,
             onSelect = { activeTab = it },
@@ -201,7 +296,6 @@ fun PlannerScreen(
                                     color = OnAmoled
                                 )
                                 if (primaryGoal != null) {
-                                    val todayEpoch = LocalDate.now(ZoneId.systemDefault()).toEpochDay()
                                     val daysLeft = (primaryGoal.targetDateEpoch - todayEpoch).coerceAtLeast(0L)
                                     Text(
                                         text = "D-$daysLeft · Daily goal ${formatMinutesReadable(primaryGoal.targetDailyMinutes)}",
@@ -213,11 +307,26 @@ fun PlannerScreen(
                                 }
                             }
                         }
-                        TextButton(
-                            onClick = { showGoalDialog = true },
-                            modifier = Modifier.testTag("edit_exam_goal_button")
-                        ) {
-                            Text(if (primaryGoal == null) "Set Goal" else "Update", color = FocusEmerald)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (primaryGoal != null && state.hasCalendarPermission) {
+                                IconButton(
+                                    onClick = { viewModel.syncExamGoalToGoogleCalendar(primaryGoal) },
+                                    modifier = Modifier.testTag("sync_exam_goal_calendar_button")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.CalendarMonth,
+                                        contentDescription = "Add Exam D-Day to Google Calendar",
+                                        tint = FocusCyan,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = { showGoalDialog = true },
+                                modifier = Modifier.testTag("edit_exam_goal_button")
+                            ) {
+                                Text(if (primaryGoal == null) "Set Goal" else "Update", color = FocusEmerald)
+                            }
                         }
                     }
                     if (primaryGoal != null) {
@@ -231,7 +340,7 @@ fun PlannerScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${formatMinutesReadable(studiedMinutesToday)} / ${formatMinutesReadable(primaryGoal.targetDailyMinutes)} today",
+                            text = "${formatMinutesReadable(studiedMinutesToday)} / ${formatMinutesReadable(primaryGoal.targetDailyMinutes)}",
                             style = TabularStatStyle.copy(fontSize = 11.5.sp),
                             color = OnAmoledMuted
                         )
@@ -266,7 +375,7 @@ fun PlannerScreen(
             if (todos.isEmpty()) {
                 AmoledCard(containerColor = AmoledSurface, borderColor = AmoledOutlineSubtle) {
                     Text(
-                        "Add today's problem sets or chapters per subject, then tap Play to jump right into focus.",
+                        "Add problem sets or chapters per subject for this day, then tap Play to jump right into focus.",
                         style = MaterialTheme.typography.bodySmall,
                         color = OnAmoledMuted,
                         modifier = Modifier.padding(14.dp)
@@ -321,7 +430,7 @@ fun PlannerScreen(
                 }
             }
         } else {
-            // TAB 1: AI DAY SCHEDULER & VOICE ALARMS
+            // TAB 1: GOOGLE CALENDAR + AI DAY SCHEDULER + UNLIMITED VOICE ALARMS
             if (!canScheduleExact) {
                 AmoledCard(
                     containerColor = AmoledSurfaceElevated,
@@ -334,7 +443,7 @@ fun PlannerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "Allow exact alarms so every task announces on time.",
+                            "Allow exact alarms so every schedule announces on time.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnAmoled,
                             modifier = Modifier.weight(1f)
@@ -349,15 +458,74 @@ fun PlannerScreen(
                 Spacer(Modifier.height(12.dp))
             }
 
+            // Google Calendar Two-Way Sync Card
+            GoogleCalendarSyncCard(
+                hasPermission = state.hasCalendarPermission,
+                calendars = state.calendars,
+                selectedCalendar = state.selectedCalendar,
+                events = state.calendarEvents,
+                blocksCount = blocks.size,
+                isSyncing = state.isSyncingCalendar,
+                autoSync = state.autoSyncCalendar,
+                onRequestPermission = {
+                    calendarPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.READ_CALENDAR,
+                            Manifest.permission.WRITE_CALENDAR
+                        )
+                    )
+                },
+                onSelectCalendar = viewModel::selectCalendar,
+                onToggleAutoSync = viewModel::setAutoSyncCalendar,
+                onImportEvents = viewModel::importCalendarEventsForSelectedDay,
+                onSyncAllBlocks = viewModel::syncSelectedDayToGoogleCalendar,
+                onImportSingleEvent = viewModel::importSingleCalendarEvent,
+                onOpenCalendarApp = {
+                    runCatching {
+                        context.startActivity(container.googleCalendarSyncManager.buildOpenCalendarIntent(selectedDayEpoch))
+                    }
+                }
+            )
+
+            Spacer(Modifier.height(14.dp))
+
             AmoledCard(containerColor = AmoledSurface, borderColor = AmoledOutlineSubtle) {
                 Column(Modifier.padding(16.dp)) {
-                    SectionLabel("AI Day Architect")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionLabel("AI Day Architect · Unlimited Schedules")
+                        if (blocks.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (replaceExistingOnGenerate) FocusAmber.copy(alpha = 0.16f) else FocusEmeraldDim,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (replaceExistingOnGenerate) FocusAmber else FocusEmerald.copy(alpha = 0.5f)
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { replaceExistingOnGenerate = !replaceExistingOnGenerate }
+                                    .testTag("planner_append_replace_toggle")
+                            ) {
+                                Text(
+                                    text = if (replaceExistingOnGenerate) "Mode: Replace Day" else "Mode: Append",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (replaceExistingOnGenerate) FocusAmber else FocusEmerald,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = state.availableHours,
                         onValueChange = viewModel::updateHours,
-                        label = { Text("Available hours today") },
-                        placeholder = { Text("e.g. 9am-1pm, 3pm-6pm") },
+                        label = { Text("Available hours") },
+                        placeholder = { Text("e.g. 6am-10pm or full day") },
                         modifier = Modifier.fillMaxWidth().testTag("planner_hours_input")
                     )
                     Spacer(Modifier.height(10.dp))
@@ -381,8 +549,8 @@ fun PlannerScreen(
                     OutlinedTextField(
                         value = state.goalsAndBlocks,
                         onValueChange = viewModel::updateGoals,
-                        label = { Text("Goals / required blocks") },
-                        placeholder = { Text("e.g. meds at 9, Physics Ch4, meal at 1") },
+                        label = { Text("All schedules / required blocks (no limit)") },
+                        placeholder = { Text("List as many schedules as you want — 5, 10, 15+ blocks") },
                         minLines = 2,
                         modifier = Modifier.fillMaxWidth().testTag("planner_goals_input")
                     )
@@ -392,7 +560,7 @@ fun PlannerScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
-                            onClick = viewModel::generatePlan,
+                            onClick = { viewModel.generatePlan(replaceExisting = replaceExistingOnGenerate) },
                             enabled = !state.isGenerating,
                             colors = ButtonDefaults.buttonColors(containerColor = FocusEmerald, contentColor = AmoledBlack),
                             shape = RoundedCornerShape(12.dp),
@@ -405,11 +573,20 @@ fun PlannerScreen(
                                 Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                             }
-                            Text(if (state.isGenerating) "Building…" else "Generate", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = when {
+                                    state.isGenerating -> "Building…"
+                                    blocks.isNotEmpty() && !replaceExistingOnGenerate -> "Append AI"
+                                    else -> "Generate"
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                         OutlinedButton(
                             onClick = {
                                 editingBlock = null
+                                suggestedStartMinute = nextSuggestedSlot
+                                dialogBatchNonce += 1
                                 showBlockDialog = true
                             },
                             shape = RoundedCornerShape(12.dp),
@@ -417,7 +594,7 @@ fun PlannerScreen(
                         ) {
                             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Add Block", color = OnAmoled)
+                            Text("Add Schedule", color = OnAmoled)
                         }
                     }
                 }
@@ -434,7 +611,25 @@ fun PlannerScreen(
 
             if (blocks.isNotEmpty()) {
                 Spacer(Modifier.height(18.dp))
-                SectionLabel("Scheduled Voice-Alarm Blocks (${blocks.size})")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionLabel("Scheduled Blocks (${blocks.size})")
+                    TextButton(
+                        onClick = {
+                            editingBlock = null
+                            suggestedStartMinute = nextSuggestedSlot
+                            dialogBatchNonce += 1
+                            showBlockDialog = true
+                        }
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(15.dp), tint = FocusEmerald)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add More", color = FocusEmerald)
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 blocks.sortedBy { it.startMinuteOfDay }.forEach { block ->
                     BlockRow(
@@ -442,7 +637,16 @@ fun PlannerScreen(
                         onToggle = { viewModel.toggleCompleted(block) },
                         onEdit = {
                             editingBlock = block
+                            suggestedStartMinute = block.startMinuteOfDay
+                            dialogBatchNonce += 1
                             showBlockDialog = true
+                        },
+                        onAddToCalendar = {
+                            runCatching {
+                                context.startActivity(
+                                    container.googleCalendarSyncManager.buildQuickAddIntent(block, selectedDayEpoch)
+                                )
+                            }
                         },
                         onDelete = { viewModel.deleteBlock(block) }
                     )
@@ -476,23 +680,209 @@ fun PlannerScreen(
     }
 
     if (showBlockDialog) {
-        BlockEditorDialog(
-            initial = editingBlock,
-            onDismiss = { showBlockDialog = false },
-            onSave = { title, why, microStep, startMin, durationMin, category, isBuffer ->
-                viewModel.saveBlock(
-                    existing = editingBlock,
-                    title = title,
-                    why = why,
-                    microStep = microStep,
-                    startMinuteOfDay = startMin,
-                    durationMinutes = durationMin,
-                    category = category,
-                    isDecompressionBuffer = isBuffer
-                )
-                showBlockDialog = false
+        androidx.compose.runtime.key(dialogBatchNonce) {
+            BlockEditorDialog(
+                initial = editingBlock,
+                defaultStartMinute = editingBlock?.startMinuteOfDay ?: suggestedStartMinute,
+                onDismiss = { showBlockDialog = false },
+                onSave = { title, why, microStep, startMin, durationMin, category, isBuffer, addAnother ->
+                    viewModel.saveBlock(
+                        existing = editingBlock,
+                        title = title,
+                        why = why,
+                        microStep = microStep,
+                        startMinuteOfDay = startMin,
+                        durationMinutes = durationMin,
+                        category = category,
+                        isDecompressionBuffer = isBuffer
+                    )
+                    if (addAnother && editingBlock == null) {
+                        suggestedStartMinute = (startMin + durationMin + 5).coerceIn(0, 23 * 60 + 45)
+                        dialogBatchNonce += 1
+                    } else {
+                        showBlockDialog = false
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun GoogleCalendarSyncCard(
+    hasPermission: Boolean,
+    calendars: List<com.adhdcompanion.focus.data.calendar.CalendarAccountInfo>,
+    selectedCalendar: com.adhdcompanion.focus.data.calendar.CalendarAccountInfo?,
+    events: List<com.adhdcompanion.focus.data.calendar.CalendarEventItem>,
+    blocksCount: Int,
+    isSyncing: Boolean,
+    autoSync: Boolean,
+    onRequestPermission: () -> Unit,
+    onSelectCalendar: (com.adhdcompanion.focus.data.calendar.CalendarAccountInfo) -> Unit,
+    onToggleAutoSync: (Boolean) -> Unit,
+    onImportEvents: () -> Unit,
+    onSyncAllBlocks: () -> Unit,
+    onImportSingleEvent: (com.adhdcompanion.focus.data.calendar.CalendarEventItem) -> Unit,
+    onOpenCalendarApp: () -> Unit
+) {
+    AmoledCard(
+        containerColor = AmoledSurface,
+        borderColor = if (hasPermission) FocusCyan.copy(alpha = 0.4f) else AmoledOutlineSubtle,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.CalendarMonth, contentDescription = null, tint = FocusCyan, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "Google Calendar Sync",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmoled
+                        )
+                        Text(
+                            text = if (hasPermission) {
+                                selectedCalendar?.let { "${it.displayName} (${it.accountName})" }
+                                    ?: "Connected to device Calendar"
+                            } else {
+                                "Import events & sync all schedules two-way"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(onClick = onOpenCalendarApp, modifier = Modifier.testTag("open_google_calendar_button")) {
+                    Icon(Icons.Filled.OpenInNew, contentDescription = "Open Calendar app", tint = FocusCyan, modifier = Modifier.size(18.dp))
+                }
             }
-        )
+
+            if (!hasPermission) {
+                Button(
+                    onClick = onRequestPermission,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FocusCyan, contentColor = AmoledBlack),
+                    modifier = Modifier.fillMaxWidth().testTag("connect_google_calendar_button")
+                ) {
+                    Icon(Icons.Filled.CalendarMonth, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Connect Google Calendar", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                if (calendars.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        calendars.forEach { cal ->
+                            val isSelected = cal.calendarId == selectedCalendar?.calendarId
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSelectCalendar(cal) },
+                                label = {
+                                    Text(
+                                        text = if (cal.isGoogleAccount) cal.accountName.ifBlank { cal.displayName } else cal.displayName,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FocusCyan.copy(alpha = 0.2f),
+                                    selectedLabelColor = FocusCyan
+                                )
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Auto-sync new schedules to Calendar", style = MaterialTheme.typography.bodySmall, color = OnAmoled)
+                    Switch(
+                        checked = autoSync,
+                        onCheckedChange = onToggleAutoSync,
+                        colors = SwitchDefaults.colors(checkedThumbColor = AmoledBlack, checkedTrackColor = FocusCyan),
+                        modifier = Modifier.testTag("calendar_auto_sync_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onImportEvents,
+                        enabled = !isSyncing,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.75.dp, FocusCyan.copy(alpha = 0.5f)),
+                        modifier = Modifier.weight(1f).testTag("calendar_import_button")
+                    ) {
+                        Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = FocusCyan, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Import", color = FocusCyan, style = MaterialTheme.typography.labelMedium)
+                    }
+                    Button(
+                        onClick = onSyncAllBlocks,
+                        enabled = !isSyncing && blocksCount > 0,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = FocusCyan, contentColor = AmoledBlack),
+                        modifier = Modifier.weight(1f).testTag("calendar_push_all_button")
+                    ) {
+                        Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Sync All ($blocksCount)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                if (events.isNotEmpty()) {
+                    HorizontalDivider(thickness = 0.75.dp, color = AmoledOutlineSubtle)
+                    Text(
+                        text = "Events on Calendar (${events.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = FocusCyan
+                    )
+                    val zone = remember { ZoneId.systemDefault() }
+                    val timeFmt = remember { DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()) }
+                    events.take(8).forEach { ev ->
+                        val startStr = if (ev.allDay) {
+                            "All day"
+                        } else {
+                            LocalDateTime.ofInstant(Instant.ofEpochMilli(ev.startMillis), zone).format(timeFmt)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Filled.Event, contentDescription = null, tint = FocusCyan, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Column {
+                                    Text(ev.title, style = MaterialTheme.typography.bodySmall, color = OnAmoled, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(startStr, style = TabularStatStyle.copy(fontSize = 11.sp), color = OnAmoledMuted)
+                                }
+                            }
+                            TextButton(onClick = { onImportSingleEvent(ev) }) {
+                                Text("+ Schedule", color = FocusEmerald, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -616,6 +1006,7 @@ private fun BlockRow(
     block: DayBlock,
     onToggle: () -> Unit,
     onEdit: () -> Unit,
+    onAddToCalendar: () -> Unit,
     onDelete: () -> Unit
 ) {
     AmoledCard(
@@ -648,6 +1039,9 @@ private fun BlockRow(
                     Text("Step: ${block.microStep}", style = MaterialTheme.typography.labelSmall, color = FocusEmerald)
                 }
             }
+            IconButton(onClick = onAddToCalendar) {
+                Icon(Icons.Filled.CalendarMonth, contentDescription = "Send to Google Calendar", tint = FocusCyan, modifier = Modifier.size(18.dp))
+            }
             IconButton(onClick = onEdit) {
                 Icon(Icons.Filled.Edit, contentDescription = "Edit block", tint = OnAmoledMuted)
             }
@@ -662,6 +1056,7 @@ private fun BlockRow(
 @Composable
 private fun BlockEditorDialog(
     initial: DayBlock?,
+    defaultStartMinute: Int,
     onDismiss: () -> Unit,
     onSave: (
         title: String,
@@ -670,30 +1065,27 @@ private fun BlockEditorDialog(
         startMinuteOfDay: Int,
         durationMinutes: Int,
         category: BlockCategory,
-        isBuffer: Boolean
+        isBuffer: Boolean,
+        addAnother: Boolean
     ) -> Unit
 ) {
-    val cal = remember { Calendar.getInstance() }
-    val defaultStartMinute = initial?.startMinuteOfDay
-        ?: (cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE))
-
     var title by remember { mutableStateOf(initial?.title.orEmpty()) }
     var why by remember { mutableStateOf(initial?.why.orEmpty()) }
     var microStep by remember { mutableStateOf(initial?.microStep.orEmpty()) }
-    var durationMinutes by remember { mutableIntStateOf(initial?.durationMinutes ?: 30) }
+    var durationMinutes by remember { mutableIntStateOf(initial?.durationMinutes ?: 45) }
     var category by remember { mutableStateOf(initial?.category ?: BlockCategory.STUDY) }
     var isBuffer by remember { mutableStateOf(initial?.isDecompressionBuffer ?: false) }
 
     val timeState = rememberTimePickerState(
-        initialHour = defaultStartMinute / 60,
-        initialMinute = defaultStartMinute % 60,
+        initialHour = (defaultStartMinute / 60).coerceIn(0, 23),
+        initialMinute = (defaultStartMinute % 60).coerceIn(0, 59),
         is24Hour = false
     )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = AmoledSurfaceElevated,
-        title = { Text(if (initial == null) "Add block" else "Edit block", color = OnAmoled) },
+        title = { Text(if (initial == null) "Add Schedule" else "Edit Schedule", color = OnAmoled) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -701,9 +1093,9 @@ private fun BlockEditorDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Block title") },
+                    label = { Text("Schedule title") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("block_editor_title_input")
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -727,7 +1119,7 @@ private fun BlockEditorDialog(
                 Text("Duration", style = MaterialTheme.typography.labelLarge, color = OnAmoled)
                 Spacer(Modifier.height(4.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(10, 15, 25, 45, 60, 90).forEach { mins ->
+                    listOf(10, 15, 25, 45, 60, 90, 120).forEach { mins ->
                         FilterChip(selected = durationMinutes == mins, onClick = { durationMinutes = mins }, label = { Text("${mins}m") })
                     }
                 }
@@ -758,13 +1150,27 @@ private fun BlockEditorDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    val startMin = timeState.hour * 60 + timeState.minute
-                    onSave(title, why, microStep, startMin, durationMinutes, category, isBuffer)
-                },
-                enabled = title.isNotBlank()
-            ) { Text("Save") }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (initial == null) {
+                    OutlinedButton(
+                        onClick = {
+                            val startMin = timeState.hour * 60 + timeState.minute
+                            onSave(title, why, microStep, startMin, durationMinutes, category, isBuffer, true)
+                        },
+                        enabled = title.isNotBlank(),
+                        border = BorderStroke(0.75.dp, AmoledOutline),
+                        modifier = Modifier.testTag("block_editor_save_next_button")
+                    ) { Text("+ Another", color = FocusEmerald) }
+                }
+                Button(
+                    onClick = {
+                        val startMin = timeState.hour * 60 + timeState.minute
+                        onSave(title, why, microStep, startMin, durationMinutes, category, isBuffer, false)
+                    },
+                    enabled = title.isNotBlank(),
+                    modifier = Modifier.testTag("block_editor_save_button")
+                ) { Text("Save") }
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
