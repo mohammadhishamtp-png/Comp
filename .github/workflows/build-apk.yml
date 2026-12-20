@@ -143,12 +143,15 @@ jobs:
           mkdir -p app/libs
           if [ -n "${SHERPA_ONNX_AAR_URL:-}" ] && ! ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
             echo "Downloading Sherpa-ONNX AAR from configured SHERPA_ONNX_AAR_URL…"
-            curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}" || \
+            if ! curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}" || [ ! -s app/libs/sherpa-onnx.aar ]; then
+              rm -f app/libs/sherpa-onnx.aar
               echo "::warning::Failed to download SHERPA_ONNX_AAR_URL; continuing with ENABLE_SHERPA_ONNX=false."
+            fi
           fi
-          if ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
-            echo "Found Sherpa-ONNX AAR in app/libs/ — enabling sonnx build flag."
-            ls -lh app/libs/sherpa-onnx*.aar
+          FOUND_AAR=$(find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c 2>/dev/null | head -n 1 || true)
+          if [ -n "${FOUND_AAR}" ]; then
+            echo "Found Sherpa-ONNX AAR (${FOUND_AAR}) — enabling sonnx build flag."
+            ls -lh "${FOUND_AAR}"
             echo "ENABLE_SHERPA_ONNX_FLAG=true" >> "$GITHUB_ENV"
           else
             echo "No Sherpa-ONNX AAR in app/libs/ — building cleanly with ENABLE_SHERPA_ONNX=false."

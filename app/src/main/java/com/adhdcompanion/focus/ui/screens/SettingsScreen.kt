@@ -193,7 +193,7 @@ fun SettingsScreen(
     var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
     var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
     var cloudTtsKeyVisible by remember { mutableStateOf(false) }
-    val sonnxStatusText = remember { container.ttsManager.sherpaTtsEngine.statusSummary() }
+    var sonnxStatus by remember { mutableStateOf(container.ttsManager.sherpaTtsEngine.getStatus()) }
     var showFallbackPinDialog by remember { mutableStateOf(false) }
     var fallbackPinInput by remember { mutableStateOf("") }
     var fallbackPinFeedback by remember { mutableStateOf<String?>(null) }
@@ -216,6 +216,7 @@ fun SettingsScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 jarvisA11yEnabled = JarvisAccessibilityService.isServiceEnabled(context)
                 deviceAdminActive = container.securityGateManager.isDeviceAdminActive()
+                sonnxStatus = container.ttsManager.sherpaTtsEngine.getStatus()
                 faceStatusText = when {
                     !container.faceAuthManager.isModelAvailable() ->
                         "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
@@ -1106,9 +1107,9 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        sonnxStatusText,
+                        sonnxStatus.summary,
                         style = MaterialTheme.typography.bodySmall,
-                        color = FocusCyan
+                        color = if (sonnxStatus.compiled && sonnxStatus.hasUsableBundle) FocusEmerald else FocusCyan
                     )
 
                     Spacer(Modifier.height(12.dp))

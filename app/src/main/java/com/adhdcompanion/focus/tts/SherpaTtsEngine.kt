@@ -45,6 +45,15 @@ class SherpaTtsEngine(context: Context) {
     val modelsDir: File
         get() = File(appContext.filesDir, MODELS_DIR_NAME)
 
+    data class SonnxStatus(
+        val compiled: Boolean,
+        val runtimeLinked: Boolean,
+        val modelCount: Int,
+        val hasUsableBundle: Boolean,
+        val modelsDirPath: String,
+        val summary: String
+    )
+
     /**
      * Checks whether the `sonnx` runtime AAR is present in this build.
      */
@@ -69,8 +78,8 @@ class SherpaTtsEngine(context: Context) {
     }
 
     /**
-     * Returns `true` only when the `sonnx` library is linked AND a usable `.onnx` + `tokens.txt`
-     * model bundle exists under `filesDir/tts_models/`.
+     * Returns `true` only when the `sonnx` library is compiled/linked AND a usable
+     * `.onnx` + `tokens.txt` model bundle exists under `filesDir/tts_models/`.
      */
     fun isReadyForLanguage(preferMalayalam: Boolean): Boolean {
         if (!BuildConfig.ENABLE_SHERPA_ONNX && !isRuntimeLibraryPresent()) {
@@ -79,20 +88,32 @@ class SherpaTtsEngine(context: Context) {
         return findBestModelBundle(preferMalayalam) != null && isRuntimeLibraryPresent()
     }
 
-    fun statusSummary(): String {
-        val models = listInstalledModels()
+    fun getStatus(): SonnxStatus {
+        val compiled = BuildConfig.ENABLE_SHERPA_ONNX
         val hasLib = isRuntimeLibraryPresent()
-        return when {
-            !hasLib && !BuildConfig.ENABLE_SHERPA_ONNX ->
-                "sonnx runtime disabled in this build (add sherpa-onnx AAR + -PenableSherpaOnnx=true). Models found: ${models.size}."
-            !hasLib ->
-                "sonnx build flag ON, but sherpa-onnx AAR not found in app/libs/. Models found: ${models.size}."
-            models.isEmpty() ->
-                "sonnx runtime ready. Add Malayalam/English .onnx + tokens.txt to filesDir/$MODELS_DIR_NAME/."
+        val models = listInstalledModels()
+        val usable = findBestModelBundle(preferMalayalam = true) != null
+        val summary = when {
+            !compiled && !hasLib ->
+                "sonnx: not compiled (ENABLE_SHERPA_ONNX=false). Models: ${models.size}."
+            compiled && !hasLib ->
+                "sonnx: compiled flag ON, AAR stubbed/missing. Models: ${models.size}."
+            !usable ->
+                "sonnx: compiled & ready; add .onnx + tokens.txt in filesDir/$MODELS_DIR_NAME/ (found ${models.size} .onnx)."
             else ->
-                "sonnx ready with ${models.size} model(s) in filesDir/$MODELS_DIR_NAME/."
+                "sonnx: compiled & model ready (${models.size} .onnx in filesDir/$MODELS_DIR_NAME/)."
         }
+        return SonnxStatus(
+            compiled = compiled,
+            runtimeLinked = hasLib,
+            modelCount = models.size,
+            hasUsableBundle = usable,
+            modelsDirPath = modelsDir.absolutePath,
+            summary = summary
+        )
     }
+
+    fun statusSummary(): String = getStatus().summary
 
     /**
      * Synthesizes and plays [text] using `sonnx` (`OfflineTts`) when available.
