@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,6 +80,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.adhdcompanion.focus.alarm.AlarmScheduler
 import com.adhdcompanion.focus.alarm.AlarmService
@@ -117,7 +121,8 @@ fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit,
     onOpenFocusLock: () -> Unit,
-    onOpenStudyPlanWizard: () -> Unit = {}
+    onOpenStudyPlanWizard: () -> Unit = {},
+    onOpenFaceEnroll: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -177,14 +182,30 @@ fun SettingsScreen(
     var faceStatusText by remember {
         mutableStateOf(
             when {
-                !container.faceAuthManager.isModelAssetPresent() ->
-                    "Optional: place mobilefacenet.tflite in app/src/main/assets/"
+                !container.faceAuthManager.isModelAvailable() ->
+                    "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
                 container.faceAuthManager.isFaceEnrolled() -> "Hisham's Face-ID is enrolled."
                 else -> "Ready to enroll Hisham's Face-ID."
             }
         )
     }
     var jarvisA11yEnabled by remember { mutableStateOf(JarvisAccessibilityService.isServiceEnabled(context)) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                jarvisA11yEnabled = JarvisAccessibilityService.isServiceEnabled(context)
+                faceStatusText = when {
+                    !container.faceAuthManager.isModelAvailable() ->
+                        "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
+                    container.faceAuthManager.isFaceEnrolled() -> "Hisham's Face-ID is enrolled."
+                    else -> "Ready to enroll Hisham's Face-ID."
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val continuousVoicePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -198,29 +219,6 @@ fun SettingsScreen(
         } else {
             prefs.continuousVoiceEnabled = false
             continuousVoiceEnabled = false
-        }
-    }
-
-    val enrollFacePermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (!granted) {
-            faceStatusText = "Camera permission is needed to enroll Face-ID, Hisham."
-            return@rememberLauncherForActivityResult
-        }
-        scope.launch {
-            isEnrollingFace = true
-            faceStatusText = "Looking for Hisham's face…"
-            val res = container.faceAuthManager.enrollFromLifecycle(lifecycleOwner)
-            isEnrollingFace = false
-            faceStatusText = when (res) {
-                is FaceAuthResult.Match -> "Hisham's Face-ID enrolled."
-                is FaceAuthResult.ModelMissing -> "Add mobilefacenet.tflite to app/src/main/assets/ first."
-                is FaceAuthResult.NoFaceDetected -> "No face detected. Try good lighting, Hisham."
-                is FaceAuthResult.PermissionMissing -> "Camera permission required."
-                is FaceAuthResult.Error -> res.message
-                else -> "Couldn't enroll face right now, Hisham."
-            }
         }
     }
 
@@ -904,23 +902,23 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { enrollFacePermLauncher.launch(Manifest.permission.CAMERA) },
+                            onClick = {
+                                if (!container.faceAuthManager.isModelAvailable()) {
+                                    val msg = "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
+                                    faceStatusText = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                } else {
+                                    onOpenFaceEnroll()
+                                }
+                            },
                             enabled = !isEnrollingFace,
                             border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.5f)),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("jarvis_enroll_face_button")
                         ) {
-                            if (isEnrollingFace) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = FocusEmerald
-                                )
-                                Spacer(Modifier.width(6.dp))
-                            }
                             Text(
-                                if (isEnrollingFace) "Enrolling…" else "Enroll Face-ID",
+                                if (container.faceAuthManager.isFaceEnrolled()) "Re-Enroll Face-ID" else "Enroll Face-ID",
                                 color = OnAmoled
                             )
                         }

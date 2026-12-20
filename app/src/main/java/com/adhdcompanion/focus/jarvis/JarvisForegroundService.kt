@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,15 +35,19 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Continuous zero-break foreground voice listener (`FOREGROUND_SERVICE_MICROPHONE`)
+ * Zero-tick continuous foreground voice listener (`FOREGROUND_SERVICE_MICROPHONE`)
  * optimized for Hisham's 4GB RAM Redmi Pad SE 4G.
  *
- * Features:
- * - Immediately re-arms SpeechRecognizer in `onResults`, `onError` (ignoring NO_MATCH/TIMEOUT silently),
- *   and after TTS `onDone`.
- * - Barge-in: speaking or tapping the floating mic pill stops TTS immediately and captures the new command.
- * - Global STOP AGENT kill-switch via notification action or voice ("stop", "cancel", "stop agent").
- * - Feeds 6-turn rolling context from [JarvisAgentBus] into `ActionRouter`.
+ * Primary STT: Groq Whisper (`whisper-large-v3-turbo`, `language=en`) via [GroqWhisperTranscriber]
+ * with AudioRecord (16kHz mono PCM, RMS VAD, 1200ms silence cutoff) — zero start/stop chime.
+ *
+ * Fallback STT (offline / Whisper error): Android [SpeechRecognizer] (`en-IN`,
+ * `LANGUAGE_MODEL_FREE_FORM`, `EXTRA_PREFER_OFFLINE = false`, confidence >= 0.45f except
+ * critical stop/cancel/lock commands). Briefly mutes STREAM_NOTIFICATION & STREAM_SYSTEM
+ * around `startListening()` and restores them promptly without ever muting STREAM_MUSIC.
+ *
+ * Includes 500ms post-TTS cooldown, 600–1000ms error backoff, barge-in, 6-turn rolling
+ * conversation context, and a global STOP AGENT kill-switch.
  */
 class JarvisForegroundService : Service() {
 
@@ -50,20 +55,27 @@ class JarvisForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var recognizer: SpeechRecognizer? = null
+    private var whisperJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeCommandJob: Job? = null
     private var isServiceActive = false
     private var isRestartScheduled = false
 
+    private var audioManager: AudioManager? = null
+    private var savedNotificationVolume: Int? = null
+    private var savedSystemVolume: Int? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         ensureNotificationChannel()
         acquireWakeLock()
         JarvisAgentBus.registerActiveAgentCanceller {
             activeCommandJob?.cancel()
             activeCommandJob = null
+            cancelActiveListening()
             val container = (application as App).container
             container.speechManager.stop()
         }
@@ -75,7 +87,7 @@ class JarvisForegroundService : Service() {
                 JarvisAgentBus.requestStop()
                 val container = (application as App).container
                 container.speechManager.speakNativeOnly("Stopped, Hisham.") {
-                    scheduleRearm(180L)
+                    scheduleRearm(POST_TTS_COOLDOWN_MS)
                 }
                 return START_STICKY
             }
@@ -126,18 +138,63 @@ class JarvisForegroundService : Service() {
         val container = (application as App).container
         container.speechManager.stop()
         JarvisAgentBus.updateState { it.copy(isSpeaking = false, statusText = "Listening, Hisham…") }
-        startListeningNow()
+        startListeningNow(preferFallback = false)
     }
 
-    private fun startListeningNow() {
-        if (!isServiceActive || !SpeechRecognizer.isRecognitionAvailable(this)) return
+    private fun startListeningNow(preferFallback: Boolean = false) {
+        if (!isServiceActive) return
         isRestartScheduled = false
+        cancelActiveListening()
+
+        val container = (application as App).container
+        if (!preferFallback && container.groqWhisperTranscriber.isAvailable()) {
+            startWhisperCapture()
+        } else {
+            startSpeechRecognizerFallback()
+        }
+    }
+
+    private fun startWhisperCapture() {
+        val container = (application as App).container
+        whisperJob = serviceScope.launch {
+            val result = container.groqWhisperTranscriber.listenAndTranscribe(
+                onSpeechStarted = {
+                    if (JarvisAgentBus.state.value.isSpeaking) {
+                        container.speechManager.stop()
+                        JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
+                    }
+                },
+                onListeningStateChanged = { listening ->
+                    JarvisAgentBus.updateState { it.copy(isListening = listening) }
+                }
+            )
+
+            if (!isServiceActive) return@launch
+            when (result) {
+                is WhisperResult.Transcript -> handleRecognizedUtterance(result.text)
+                is WhisperResult.NoSpeech -> scheduleRearm(180L)
+                is WhisperResult.Cancelled -> Unit
+                is WhisperResult.Error -> {
+                    // Seamless fallback to SpeechRecognizer when offline or Whisper fails
+                    startSpeechRecognizerFallback()
+                }
+            }
+        }
+    }
+
+    private fun startSpeechRecognizerFallback() {
+        if (!isServiceActive || !SpeechRecognizer.isRecognitionAvailable(this)) {
+            scheduleRearm(NO_MATCH_BACKOFF_MS)
+            return
+        }
         destroyRecognizer()
+        muteSystemBeepStreamsBriefly()
 
         val rec = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = true) }
             }
 
@@ -150,26 +207,37 @@ class JarvisForegroundService : Service() {
             }
 
             override fun onResults(results: Bundle?) {
+                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = false) }
-                val text = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-                if (text.isNotBlank()) {
-                    handleRecognizedUtterance(text)
-                } else {
-                    scheduleRearm(150L)
+                val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                val text = candidates.firstOrNull()?.trim().orEmpty()
+                val confidence = scores?.firstOrNull() ?: 1.0f
+
+                if (text.isBlank()) {
+                    scheduleRearm(NO_MATCH_BACKOFF_MS)
+                    return
                 }
+
+                val isCriticalCommand = CRITICAL_BYPASS_KEYWORDS.any { kw ->
+                    text.lowercase(Locale.ROOT).contains(kw)
+                }
+                if (confidence < MIN_CONFIDENCE_SCORE && !isCriticalCommand) {
+                    scheduleRearm(NO_MATCH_BACKOFF_MS)
+                    return
+                }
+                handleRecognizedUtterance(text)
             }
 
             override fun onError(error: Int) {
+                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = false) }
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRearm(150L)
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRearm(NO_MATCH_BACKOFF_MS)
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleRearm(BUSY_BACKOFF_MS)
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> stopSelfCleanly()
-                    else -> scheduleRearm(350L)
+                    else -> scheduleRearm(GENERAL_BACKOFF_MS)
                 }
             }
 
@@ -193,12 +261,45 @@ class JarvisForegroundService : Service() {
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         runCatching { rec.startListening(intent) }
-            .onFailure { scheduleRearm(400L) }
+            .onFailure {
+                restoreSystemBeepStreams()
+                scheduleRearm(BUSY_BACKOFF_MS)
+            }
+    }
+
+    private fun muteSystemBeepStreamsBriefly() {
+        val am = audioManager ?: return
+        runCatching {
+            if (savedNotificationVolume == null) {
+                savedNotificationVolume = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+            }
+            if (savedSystemVolume == null) {
+                savedSystemVolume = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+            }
+            // Never mute STREAM_MUSIC so TTS remains audible.
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
+        }
+    }
+
+    private fun restoreSystemBeepStreams() {
+        val am = audioManager ?: return
+        runCatching {
+            savedNotificationVolume?.let { vol ->
+                am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, vol, 0)
+                savedNotificationVolume = null
+            }
+            savedSystemVolume?.let { vol ->
+                am.setStreamVolume(AudioManager.STREAM_SYSTEM, vol, 0)
+                savedSystemVolume = null
+            }
+        }
     }
 
     private fun handleRecognizedUtterance(utterance: String) {
@@ -268,7 +369,8 @@ class JarvisForegroundService : Service() {
         JarvisAgentBus.updateState { it.copy(isSpeaking = true) }
         container.speechManager.speakNativeOnly(text) {
             JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
-            scheduleRearm(120L)
+            // 500ms cooldown prevents self-listening after TTS finishes.
+            scheduleRearm(POST_TTS_COOLDOWN_MS)
         }
     }
 
@@ -281,7 +383,15 @@ class JarvisForegroundService : Service() {
         }, delayMs)
     }
 
+    private fun cancelActiveListening() {
+        whisperJob?.cancel()
+        whisperJob = null
+        (application as? App)?.container?.groqWhisperTranscriber?.cancel()
+        destroyRecognizer()
+    }
+
     private fun destroyRecognizer() {
+        restoreSystemBeepStreams()
         recognizer?.let { rec ->
             runCatching { rec.stopListening() }
             runCatching { rec.destroy() }
@@ -300,7 +410,7 @@ class JarvisForegroundService : Service() {
     private fun stopSelfCleanly() {
         isServiceActive = false
         JarvisAgentBus.requestStop()
-        destroyRecognizer()
+        cancelActiveListening()
         JarvisAgentBus.updateState {
             it.copy(isServiceRunning = false, isListening = false, isSpeaking = false)
         }
@@ -323,7 +433,7 @@ class JarvisForegroundService : Service() {
                 "Kairos Voice Assistant",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Continuous voice listener and STOP AGENT control for Hisham."
+                description = "Zero-tick continuous voice listener and STOP AGENT control for Hisham."
             }
             nm.createNotificationChannel(ch)
         }
@@ -359,7 +469,8 @@ class JarvisForegroundService : Service() {
     override fun onDestroy() {
         isServiceActive = false
         mainHandler.removeCallbacksAndMessages(null)
-        destroyRecognizer()
+        cancelActiveListening()
+        restoreSystemBeepStreams()
         activeCommandJob?.cancel()
         serviceScope.cancel()
         JarvisAgentBus.registerActiveAgentCanceller(null)
@@ -378,7 +489,14 @@ class JarvisForegroundService : Service() {
         const val ACTION_STOP_SERVICE = "com.adhdcompanion.focus.ACTION_STOP_SERVICE"
         const val ACTION_BARGE_IN = "com.adhdcompanion.focus.ACTION_BARGE_IN"
 
+        private const val POST_TTS_COOLDOWN_MS = 500L
+        private const val NO_MATCH_BACKOFF_MS = 700L
+        private const val BUSY_BACKOFF_MS = 1_000L
+        private const val GENERAL_BACKOFF_MS = 650L
+        private const val MIN_CONFIDENCE_SCORE = 0.45f
+
         private val STOP_PHRASES = listOf("stop", "stop agent", "cancel", "abort", "halt")
+        private val CRITICAL_BYPASS_KEYWORDS = listOf("stop", "cancel", "lock")
 
         fun start(context: Context) {
             val intent = Intent(context, JarvisForegroundService::class.java)

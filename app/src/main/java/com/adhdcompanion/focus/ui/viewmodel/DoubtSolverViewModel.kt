@@ -12,6 +12,7 @@ import com.adhdcompanion.focus.data.ai.LocalModelInfo
 import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.jarvis.FaceAuthResult
 import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
+import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.JarvisAgentBus
 import com.adhdcompanion.focus.jarvis.JarvisForegroundService
 import java.util.Locale
@@ -162,7 +163,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         container.prefs.autoExecuteMode &&
                         container.faceAuthManager.canAutoVerifyWithoutUi() &&
                         faceVerifier != null &&
-                        routeResult.command.action != JarvisActionType.SPEAK_ONLY
+                        routeResult.command.action in JarvisActionExecutor.SENSITIVE_ACTIONS
                     ) {
                         faceVerifier()
                     } else {

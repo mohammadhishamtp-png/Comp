@@ -127,6 +127,15 @@ jobs:
             exit 1
           fi
 
+      - name: Download MobileFaceNet TFLite Model
+        run: |
+          mkdir -p app/src/main/assets
+          if [ ! -f app/src/main/assets/mobilefacenet.tflite ]; then
+            curl -L -f -o app/src/main/assets/mobilefacenet.tflite \
+              "https://raw.githubusercontent.com/MCarlomagno/FaceRecognitionAuth/master/assets/mobilefacenet.tflite"
+          fi
+          ls -lh app/src/main/assets/mobilefacenet.tflite
+
       - name: Build debug APK
         run: |
           ANDROID_USER_HOME="$HOME/.android" gradle assembleDebug --stacktrace --no-build-cache \

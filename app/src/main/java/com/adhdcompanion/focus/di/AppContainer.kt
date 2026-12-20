@@ -11,6 +11,7 @@ import com.adhdcompanion.focus.data.ai.ActionRouter
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
 import com.adhdcompanion.focus.jarvis.FaceAuthManager
+import com.adhdcompanion.focus.jarvis.GroqWhisperTranscriber
 import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.ScreenAgentLoop
 import com.adhdcompanion.focus.jarvis.WebDownloadAgent
@@ -122,6 +123,10 @@ class AppContainer(context: Context) {
 
     val faceAuthManager: FaceAuthManager by lazy {
         FaceAuthManager(appContext, prefs)
+    }
+
+    val groqWhisperTranscriber: GroqWhisperTranscriber by lazy {
+        GroqWhisperTranscriber(appContext, prefs)
     }
 
     val jarvisActionExecutor: JarvisActionExecutor by lazy {

@@ -396,5 +396,13 @@ class JarvisActionExecutor(
         private const val TERMUX_PACKAGE = "com.termux"
         private const val TERMUX_RUN_SERVICE = "com.termux.app.RunCommandService"
         private const val TERMUX_ACTION_RUN = "com.termux.RUN_COMMAND"
+
+        val SENSITIVE_ACTIONS: Set<JarvisActionType> = setOf(
+            JarvisActionType.PAY_UPI,
+            JarvisActionType.SEND_WHATSAPP,
+            JarvisActionType.SEND_VOICE_NOTE,
+            JarvisActionType.SEND_SMS,
+            JarvisActionType.LOCK_DEVICE
+        )
     }
 }

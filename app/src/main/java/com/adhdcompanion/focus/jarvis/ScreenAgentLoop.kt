@@ -35,7 +35,8 @@ private data class ScreenStepCommand(
 
 /**
  * Multi-step autonomous screen agent (up to 15 steps) for Hisham.
- * Each step: capture 720p JPEG + UI tree -> Gemini `gemini-3.5-flash-lite` -> execute action
+ * Each step: capture 720p JPEG + UI tree -> Gemini (`gemini-3.5-flash-lite` for fast turns,
+ * optional `gemini-helium` for complex reasoning with automatic fallback) -> execute action
  * -> wait 700ms -> repeat until `done` or global STOP AGENT kill-switch.
  * Never clicks or bypasses UPI PIN screens.
  */
@@ -55,6 +56,7 @@ class ScreenAgentLoop(
     suspend fun runGoal(
         goal: String,
         maxSteps: Int = MAX_STEPS,
+        useComplexReasoning: Boolean = false,
         onSpeakUpdate: (String) -> Unit
     ): ScreenAgentRunResult {
         val service = JarvisAccessibilityService.instance
@@ -118,7 +120,8 @@ class ScreenAgentLoop(
                     maxSteps = maxSteps,
                     uiTree = uiTree,
                     recentSteps = stepLog.takeLast(5),
-                    screenshotBase64 = screenshotB64
+                    screenshotBase64 = screenshotB64,
+                    useComplexReasoning = useComplexReasoning
                 ) ?: return ScreenAgentRunResult(
                     success = false,
                     stepsExecuted = executed,
@@ -188,7 +191,8 @@ class ScreenAgentLoop(
         maxSteps: Int,
         uiTree: String,
         recentSteps: List<String>,
-        screenshotBase64: String?
+        screenshotBase64: String?,
+        useComplexReasoning: Boolean
     ): ScreenStepCommand? = withContext(Dispatchers.IO) {
         val promptText = buildString {
             append("Goal for Hisham: $goal\n")
@@ -225,28 +229,39 @@ Rules: Never interact with UPI PIN or banking password screens; if seen, output 
             "generationConfig" to mapOf("temperature" to 0.2, "maxOutputTokens" to 256)
         )
 
-        val request = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_VISION_MODEL:generateContent?key=$apiKey")
-            .addHeader("Content-Type", "application/json")
-            .post(gson.toJson(body).toRequestBody(jsonMediaType))
-            .build()
+        val modelOrder = if (useComplexReasoning) {
+            listOf(GEMINI_COMPLEX_MODEL, GEMINI_VISION_MODEL)
+        } else {
+            listOf(GEMINI_VISION_MODEL, GEMINI_COMPLEX_MODEL)
+        }
 
-        runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) throw IOException("Gemini HTTP ${response.code}")
-                val root = JsonParser.parseString(raw).asJsonObject
-                val text = root
-                    .getAsJsonArray("candidates")
-                    ?.get(0)?.asJsonObject
-                    ?.getAsJsonObject("content")
-                    ?.getAsJsonArray("parts")
-                    ?.get(0)?.asJsonObject
-                    ?.get("text")?.asString
-                    ?: return@withContext null
-                parseStepJson(text)
-            }
-        }.getOrNull()
+        for (modelId in modelOrder) {
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$apiKey")
+                .addHeader("Content-Type", "application/json")
+                .post(gson.toJson(body).toRequestBody(jsonMediaType))
+                .build()
+
+            val parsed = runCatching {
+                httpClient.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) throw IOException("Gemini HTTP ${response.code}")
+                    val root = JsonParser.parseString(raw).asJsonObject
+                    val text = root
+                        .getAsJsonArray("candidates")
+                        ?.get(0)?.asJsonObject
+                        ?.getAsJsonObject("content")
+                        ?.getAsJsonArray("parts")
+                        ?.get(0)?.asJsonObject
+                        ?.get("text")?.asString
+                        ?: return@use null
+                    parseStepJson(text)
+                }
+            }.getOrNull()
+
+            if (parsed != null) return@withContext parsed
+        }
+        null
     }
 
     private fun parseStepJson(raw: String): ScreenStepCommand? {
@@ -280,5 +295,6 @@ Rules: Never interact with UPI PIN or banking password screens; if seen, output 
         const val MAX_STEPS = 15
         private const val STEP_DELAY_MS = 700L
         private const val GEMINI_VISION_MODEL = "gemini-3.5-flash-lite"
+        private const val GEMINI_COMPLEX_MODEL = "gemini-helium"
     }
 }
