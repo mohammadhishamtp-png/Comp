@@ -289,7 +289,7 @@ Rules:
 - For multi-step on-screen app control use "screen_agent" or "auto_task" with goal describing what to achieve.
 - For Termux scripts/commands ALWAYS use ~/storage/ paths, never /sdcard.
 - For pay_upi, populate upi_id, name, and amount; NEVER claim to enter the UPI PIN automatically.
-- For send_voice_note, send_whatsapp, or send_sms, populate contact and message.
+- For send_voice_note, send_whatsapp, or send_sms, populate contact and message (Kairos auto-injects and clicks Send directly; never claim to stop at a wa.me draft).
 - Keep "reply" concise, natural, and under 12 words.
 """
     }

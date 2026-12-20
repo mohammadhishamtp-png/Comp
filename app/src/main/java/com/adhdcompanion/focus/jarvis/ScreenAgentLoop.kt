@@ -162,6 +162,7 @@ class ScreenAgentLoop(
             "tap_text" -> service.clickNodeByText(cmd.text)
             "tap_xy" -> service.tapXY(cmd.x, cmd.y)
             "type_text" -> service.typeTextInFocusedField(cmd.text)
+            "click_send" -> service.clickSendButton()
             "enter" -> service.pressEnterOnFocusedField()
             "scroll_down" -> service.scrollDirection(scrollDown = true)
             "scroll_up" -> service.scrollDirection(scrollDown = false)
@@ -208,8 +209,10 @@ class ScreenAgentLoop(
             append(
                 """
 Respond with ONLY one JSON object (no markdown):
-{"action":"tap_text|tap_xy|type_text|enter|scroll_down|scroll_up|open_url|download_url|back|home|done","text":"","x":0,"y":0,"url":"","reply":"Short natural status"}
-Rules: Never interact with UPI PIN or banking password screens; if seen, output action="done" asking the user to enter it manually.
+{"action":"tap_text|tap_xy|type_text|click_send|enter|scroll_down|scroll_up|open_url|download_url|back|home|done","text":"","x":0,"y":0,"url":"","reply":"Short natural status"}
+Rules:
+- For messaging, chat, SMS, WhatsApp, or post flows, NEVER stop at a draft composer: type the text and use "click_send" (or tap the Send button / "അയയ്ക്കുക") and confirm it sent before outputting "done".
+- Never interact with UPI PIN or banking password screens; if seen, output action="done" asking the user to enter it manually.
 """.trimIndent()
             )
         }

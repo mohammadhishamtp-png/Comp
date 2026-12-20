@@ -184,10 +184,16 @@ fun SettingsScreen(
     var continuousVoiceEnabled by remember { mutableStateOf(prefs.continuousVoiceEnabled) }
     var sttLanguageMode by remember { mutableStateOf(prefs.sttLanguageMode) }
     var callSpeakerphoneEnabled by remember { mutableStateOf(prefs.callSpeakerphoneEnabled) }
+    var ttsEngineMode by remember { mutableStateOf(prefs.ttsEngineMode) }
     var preferNeuralCloudTts by remember { mutableStateOf(prefs.preferNeuralCloudTts) }
+    var speechifyEndpoint by remember { mutableStateOf(prefs.speechifyEndpoint.orEmpty()) }
+    var speechifyApiKey by remember { mutableStateOf(prefs.speechifyApiKey.orEmpty()) }
+    var speechifyVoiceId by remember { mutableStateOf(prefs.speechifyVoiceId.orEmpty()) }
+    var speechifyKeyVisible by remember { mutableStateOf(false) }
     var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
     var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
     var cloudTtsKeyVisible by remember { mutableStateOf(false) }
+    val sonnxStatusText = remember { container.ttsManager.sherpaTtsEngine.statusSummary() }
     var showFallbackPinDialog by remember { mutableStateOf(false) }
     var fallbackPinInput by remember { mutableStateOf("") }
     var fallbackPinFeedback by remember { mutableStateOf<String?>(null) }
@@ -1038,7 +1044,74 @@ fun SettingsScreen(
                     HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
                     Spacer(Modifier.height(14.dp))
 
-                    // Neural Cloud TTS Fallback (HyperOS Malayalam/Natural voice via MediaPlayer + disk cache)
+                    // TTS Engine Mode Selector (Auto | sonnx | Speechify | Custom HTTP | Android)
+                    Text(
+                        "Voice Output Engine (TTS)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnAmoled
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Auto order: Speechify -> sonnx -> Custom HTTP -> Android TTS.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnAmoledMuted
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val row1 = listOf(
+                            SecurePrefsManager.TTS_ENGINE_AUTO to "Auto",
+                            SecurePrefsManager.TTS_ENGINE_SONNX to "sonnx",
+                            SecurePrefsManager.TTS_ENGINE_SPEECHIFY to "Speechify"
+                        )
+                        row1.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = ttsEngineMode == mode,
+                                onClick = {
+                                    ttsEngineMode = mode
+                                    prefs.ttsEngineMode = mode
+                                },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("tts_engine_chip_$mode")
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val row2 = listOf(
+                            SecurePrefsManager.TTS_ENGINE_CUSTOM_HTTP to "Custom HTTP",
+                            SecurePrefsManager.TTS_ENGINE_ANDROID to "Android TTS"
+                        )
+                        row2.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = ttsEngineMode == mode,
+                                onClick = {
+                                    ttsEngineMode = mode
+                                    prefs.ttsEngineMode = mode
+                                },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("tts_engine_chip_$mode")
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        sonnxStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FocusCyan
+                    )
+
+                    Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1052,7 +1125,7 @@ fun SettingsScreen(
                                 color = OnAmoled
                             )
                             Text(
-                                "Streams cached MP3/WAV via MediaPlayer (auto-used for Malayalam when configured; instant local fallback if offline).",
+                                "Uses cached MP3/WAV via MediaPlayer for English & Malayalam when online; instant local fallback offline.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnAmoledMuted
                             )
@@ -1067,6 +1140,63 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("neural_cloud_tts_switch")
                         )
                     }
+
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = speechifyEndpoint,
+                        onValueChange = {
+                            speechifyEndpoint = it
+                            prefs.speechifyEndpoint = it.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT }
+                        },
+                        label = { Text("Speechify endpoint URL") },
+                        placeholder = { Text(SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speechify_endpoint_input")
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Default: /v1/audio/speech (any /v1/audio/stream URL is auto-normalized for cached MediaPlayer playback).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnAmoledMuted
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = speechifyApiKey,
+                        onValueChange = {
+                            speechifyApiKey = it
+                            prefs.speechifyApiKey = it.trim().ifBlank { null }
+                        },
+                        label = { Text("Speechify API key") },
+                        singleLine = true,
+                        visualTransformation = if (speechifyKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { speechifyKeyVisible = !speechifyKeyVisible }) {
+                                Icon(
+                                    if (speechifyKeyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = "Toggle Speechify key visibility"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speechify_api_key_input")
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = speechifyVoiceId,
+                        onValueChange = {
+                            speechifyVoiceId = it
+                            prefs.speechifyVoiceId = it.trim().ifBlank { null }
+                        },
+                        label = { Text("Speechify Voice ID (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speechify_voice_id_input")
+                    )
+
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = cloudTtsEndpoint,
@@ -1074,7 +1204,7 @@ fun SettingsScreen(
                             cloudTtsEndpoint = it
                             prefs.cloudTtsEndpoint = it.trim().ifBlank { null }
                         },
-                        label = { Text("Cloud TTS endpoint URL") },
+                        label = { Text("Custom HTTP TTS endpoint URL") },
                         placeholder = { Text("https://texttospeech.googleapis.com/v1/text:synthesize") },
                         singleLine = true,
                         modifier = Modifier
@@ -1088,7 +1218,7 @@ fun SettingsScreen(
                             cloudTtsApiKey = it
                             prefs.cloudTtsApiKey = it.trim().ifBlank { null }
                         },
-                        label = { Text("Cloud TTS API key") },
+                        label = { Text("Custom HTTP TTS API key") },
                         singleLine = true,
                         visualTransformation = if (cloudTtsKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
@@ -1105,7 +1235,7 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Stored encrypted locally. Audio cached in cacheDir/tts_* (24h TTL, max 20 clips).",
+                        "Keys stored encrypted locally. Audio cached in cacheDir/tts_* (24h TTL, max 20 clips).",
                         style = MaterialTheme.typography.bodySmall,
                         color = OnAmoledMuted
                     )
@@ -1382,7 +1512,11 @@ fun SettingsScreen(
                 onClick = {
                     prefs.groqApiKey = groqApiKey.trim().ifBlank { null }
                     prefs.geminiApiKey = apiKey.trim().ifBlank { null }
+                    prefs.ttsEngineMode = ttsEngineMode
                     prefs.preferNeuralCloudTts = preferNeuralCloudTts
+                    prefs.speechifyEndpoint = speechifyEndpoint.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT }
+                    prefs.speechifyApiKey = speechifyApiKey.trim().ifBlank { null }
+                    prefs.speechifyVoiceId = speechifyVoiceId.trim().ifBlank { null }
                     prefs.cloudTtsEndpoint = cloudTtsEndpoint.trim().ifBlank { null }
                     prefs.cloudTtsApiKey = cloudTtsApiKey.trim().ifBlank { null }
                     prefs.useFlashLiteFallbackModel = useFallback

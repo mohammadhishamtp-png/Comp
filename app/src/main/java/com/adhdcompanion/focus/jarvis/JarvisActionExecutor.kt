@@ -73,9 +73,9 @@ class JarvisActionExecutor(
             JarvisActionType.AUTO_TASK, JarvisActionType.SCREEN_AGENT -> handleScreenAgent(command.action, command.params, onSpeakUpdate)
             JarvisActionType.FIND_FILE -> handleFindFile(command.params)
             JarvisActionType.PLACE_CALL -> handlePlaceCall(command.params, command.reply, onSpeakUpdate)
-            JarvisActionType.SEND_VOICE_NOTE -> handleSendVoiceNote(command.params, command.reply)
-            JarvisActionType.SEND_WHATSAPP -> handleSendWhatsApp(command.params, command.reply)
-            JarvisActionType.SEND_SMS -> handleSendSms(command.params, command.reply)
+            JarvisActionType.SEND_VOICE_NOTE -> handleSendVoiceNote(command.params, command.reply, onSpeakUpdate)
+            JarvisActionType.SEND_WHATSAPP -> handleSendWhatsApp(command.params, command.reply, onSpeakUpdate)
+            JarvisActionType.SEND_SMS -> handleSendSms(command.params, command.reply, onSpeakUpdate)
             JarvisActionType.SPEAK_ONLY -> JarvisExecutionResult(
                 success = true,
                 spokenReply = command.reply.ifBlank { "Done." },
@@ -252,7 +252,11 @@ class JarvisActionExecutor(
         return JarvisExecutionResult(res.success, res.message, JarvisActionType.FIND_FILE)
     }
 
-    private suspend fun handleSendVoiceNote(params: JarvisActionParams, reply: String): JarvisExecutionResult {
+    private suspend fun handleSendVoiceNote(
+        params: JarvisActionParams,
+        reply: String,
+        onSpeakUpdate: (String) -> Unit
+    ): JarvisExecutionResult {
         val msg = params.message.trim()
         if (msg.isBlank()) {
             return JarvisExecutionResult(false, "What should I say in the voice note?", JarvisActionType.SEND_VOICE_NOTE)
@@ -275,13 +279,16 @@ class JarvisActionExecutor(
             "${appContext.packageName}.fileprovider",
             wavFile
         )
-        val phone = lookupContactPhone(params.contact)
+        val phone = lookupContactPhone(params.contact)?.filter { it.isDigit() }
+        val whatsappPkg = resolveWhatsAppPackage()
+            ?: return JarvisExecutionResult(false, "WhatsApp isn't available right now.", JarvisActionType.SEND_VOICE_NOTE)
+
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "audio/wav"
-            setPackage("com.whatsapp")
+            setPackage(whatsappPkg)
             putExtra(Intent.EXTRA_STREAM, contentUri)
             if (!phone.isNullOrBlank()) {
-                putExtra("jid", "${phone.filter { it.isDigit() }}@s.whatsapp.net")
+                putExtra("jid", "$phone@s.whatsapp.net")
             }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -295,48 +302,145 @@ class JarvisActionExecutor(
             return JarvisExecutionResult(false, "WhatsApp isn't available right now.", JarvisActionType.SEND_VOICE_NOTE)
         }
 
-        if (prefs.autoExecuteMode) {
-            delay(1_200L)
-            JarvisAccessibilityService.instance?.clickNodeByText("Send")
+        if (!prefs.autoExecuteMode) {
+            return JarvisExecutionResult(
+                success = true,
+                spokenReply = "Voice note ready in WhatsApp.",
+                action = JarvisActionType.SEND_VOICE_NOTE
+            )
+        }
+
+        val service = JarvisAccessibilityService.instance
+        if (service == null) {
+            return JarvisExecutionResult(
+                success = false,
+                spokenReply = "Enable Kairos Accessibility so I can tap Send automatically.",
+                action = JarvisActionType.SEND_VOICE_NOTE,
+                needsAccessibilitySettings = true
+            )
+        }
+
+        var clickedSend = false
+        for (attempt in 0 until 6) {
+            if (JarvisAgentBus.isStopRequested()) {
+                return JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_VOICE_NOTE)
+            }
+            delay(if (attempt == 0) 900L else 550L)
+            if (service.clickSendButton()) {
+                clickedSend = true
+                break
+            }
+        }
+
+        if (clickedSend) {
+            return JarvisExecutionResult(
+                success = true,
+                spokenReply = reply.ifBlank { "Voice note sent on WhatsApp." },
+                action = JarvisActionType.SEND_VOICE_NOTE
+            )
+        }
+
+        // Vision/UI-tree fallback via ScreenAgentLoop when direct send ID didn't match
+        if (!prefs.geminiApiKey.isNullOrBlank() && !JarvisAgentBus.isStopRequested()) {
+            val agentRes = screenAgentLoop.runGoal(
+                goal = "Finish sending the attached audio voice note in WhatsApp by tapping the Send button and confirm it is sent.",
+                maxSteps = 5,
+                onSpeakUpdate = onSpeakUpdate
+            )
+            if (agentRes.success) {
+                return JarvisExecutionResult(true, reply.ifBlank { "Voice note sent on WhatsApp." }, JarvisActionType.SEND_VOICE_NOTE)
+            }
         }
 
         return JarvisExecutionResult(
-            success = true,
-            spokenReply = reply.ifBlank { "Voice note ready in WhatsApp." },
+            success = false,
+            spokenReply = "WhatsApp opened, but I couldn't confirm the voice note sent.",
             action = JarvisActionType.SEND_VOICE_NOTE
         )
     }
 
-    private fun handleSendWhatsApp(params: JarvisActionParams, reply: String): JarvisExecutionResult {
+    private suspend fun handleSendWhatsApp(
+        params: JarvisActionParams,
+        reply: String,
+        onSpeakUpdate: (String) -> Unit
+    ): JarvisExecutionResult {
         val msg = params.message.trim()
         val contact = params.contact.trim()
         if (msg.isBlank()) {
             return JarvisExecutionResult(false, "What should I send on WhatsApp?", JarvisActionType.SEND_WHATSAPP)
         }
+        val whatsappPkg = resolveWhatsAppPackage()
+            ?: return JarvisExecutionResult(false, "WhatsApp isn't installed.", JarvisActionType.SEND_WHATSAPP)
+
         val phone = lookupContactPhone(contact)?.filter { it.isDigit() }
-        val intent = if (!phone.isNullOrBlank()) {
-            val uri = Uri.parse("https://api.whatsapp.com/send?phone=$phone&text=${Uri.encode(msg)}")
-            Intent(Intent.ACTION_VIEW, uri).apply {
-                setPackage("com.whatsapp")
+        // Use whatsapp://send deep link ONLY as entry step (never wa.me manual-send stop).
+        val entryIntent = if (!phone.isNullOrBlank()) {
+            Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$phone")).apply {
+                setPackage(whatsappPkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {
             Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                setPackage("com.whatsapp")
+                setPackage(whatsappPkg)
                 putExtra(Intent.EXTRA_TEXT, msg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-        return runCatching {
-            appContext.startActivity(intent)
-            JarvisExecutionResult(true, reply.ifBlank { "Opened WhatsApp." }, JarvisActionType.SEND_WHATSAPP)
-        }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open WhatsApp.", JarvisActionType.SEND_WHATSAPP)
+
+        val launched = runCatching {
+            appContext.startActivity(entryIntent)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            return JarvisExecutionResult(false, "Couldn't open WhatsApp.", JarvisActionType.SEND_WHATSAPP)
+        }
+
+        if (!prefs.autoExecuteMode) {
+            return JarvisExecutionResult(true, "Opened WhatsApp draft.", JarvisActionType.SEND_WHATSAPP)
+        }
+
+        val service = JarvisAccessibilityService.instance
+            ?: return JarvisExecutionResult(
+                success = false,
+                spokenReply = "Enable Kairos Accessibility to send WhatsApp messages automatically.",
+                action = JarvisActionType.SEND_WHATSAPP,
+                needsAccessibilitySettings = true
+            )
+
+        val sent = performAutoSendWithVerification(
+            service = service,
+            message = msg,
+            appLabel = "WhatsApp",
+            fallbackGoal = if (!phone.isNullOrBlank()) {
+                "Send the exact message \"$msg\" in the open WhatsApp chat by injecting/typing it if missing, tapping Send, and verifying it was sent."
+            } else {
+                "Select contact \"$contact\" in WhatsApp if prompted, ensure message \"$msg\" is in the box, tap Send, and confirm it was sent."
+            },
+            needsInjectWhenMissing = !phone.isNullOrBlank(),
+            onSpeakUpdate = onSpeakUpdate
+        )
+
+        return when (sent) {
+            AutoSendOutcome.SENT -> JarvisExecutionResult(
+                success = true,
+                spokenReply = reply.ifBlank { "WhatsApp message sent." },
+                action = JarvisActionType.SEND_WHATSAPP
+            )
+            AutoSendOutcome.STOPPED -> JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_WHATSAPP)
+            AutoSendOutcome.FAILED -> JarvisExecutionResult(
+                success = false,
+                spokenReply = "Couldn't confirm the WhatsApp message was sent.",
+                action = JarvisActionType.SEND_WHATSAPP
+            )
         }
     }
 
-    private fun handleSendSms(params: JarvisActionParams, reply: String): JarvisExecutionResult {
+    private suspend fun handleSendSms(
+        params: JarvisActionParams,
+        reply: String,
+        onSpeakUpdate: (String) -> Unit
+    ): JarvisExecutionResult {
         val msg = params.message.trim()
         val contact = params.contact.trim()
         if (msg.isBlank() || contact.isBlank()) {
@@ -363,15 +467,112 @@ class JarvisActionExecutor(
             }
         }
 
-        val fallback = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
+        // Entry step only — inject/paste Malayalam or English text and click Send automatically
+        val entryIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
             putExtra("sms_body", msg)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching {
-            appContext.startActivity(fallback)
-            JarvisExecutionResult(true, "Opened Messages.", JarvisActionType.SEND_SMS)
-        }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open Messages.", JarvisActionType.SEND_SMS)
+        val launched = runCatching {
+            appContext.startActivity(entryIntent)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            return JarvisExecutionResult(false, "Couldn't open Messages.", JarvisActionType.SEND_SMS)
+        }
+
+        if (!prefs.autoExecuteMode) {
+            return JarvisExecutionResult(true, "Opened Messages draft.", JarvisActionType.SEND_SMS)
+        }
+
+        val service = JarvisAccessibilityService.instance
+            ?: return JarvisExecutionResult(
+                success = false,
+                spokenReply = "Enable Kairos Accessibility or SMS permission to send automatically.",
+                action = JarvisActionType.SEND_SMS,
+                needsAccessibilitySettings = true
+            )
+
+        val outcome = performAutoSendWithVerification(
+            service = service,
+            message = msg,
+            appLabel = "Messages",
+            fallbackGoal = "Send the SMS message \"$msg\" in the open Messages app by tapping the Send button and confirming it was sent.",
+            needsInjectWhenMissing = true,
+            onSpeakUpdate = onSpeakUpdate
+        )
+
+        return when (outcome) {
+            AutoSendOutcome.SENT -> JarvisExecutionResult(true, reply.ifBlank { "Text sent." }, JarvisActionType.SEND_SMS)
+            AutoSendOutcome.STOPPED -> JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_SMS)
+            AutoSendOutcome.FAILED -> JarvisExecutionResult(
+                success = false,
+                spokenReply = "Couldn't confirm the text was sent.",
+                action = JarvisActionType.SEND_SMS
+            )
+        }
+    }
+
+    private enum class AutoSendOutcome { SENT, STOPPED, FAILED }
+
+    private suspend fun performAutoSendWithVerification(
+        service: JarvisAccessibilityService,
+        message: String,
+        appLabel: String,
+        fallbackGoal: String,
+        needsInjectWhenMissing: Boolean,
+        onSpeakUpdate: (String) -> Unit
+    ): AutoSendOutcome {
+        // Wait up to ~4.5s for composer to load
+        var composerReady = false
+        for (i in 0 until 9) {
+            if (JarvisAgentBus.isStopRequested()) return AutoSendOutcome.STOPPED
+            delay(500L)
+            if (service.hasComposerVisible()) {
+                composerReady = true
+                break
+            }
+        }
+
+        if (composerReady) {
+            if (needsInjectWhenMissing && service.isComposerEmptyOrSent(message)) {
+                service.injectTextIntoComposer(message)
+                delay(350L)
+            }
+
+            for (attempt in 0 until 3) {
+                if (JarvisAgentBus.isStopRequested()) return AutoSendOutcome.STOPPED
+                if (service.clickSendButton()) {
+                    delay(750L)
+                    if (service.isComposerEmptyOrSent(message)) {
+                        return AutoSendOutcome.SENT
+                    }
+                }
+                delay(400L)
+            }
+        }
+
+        // Vision / UI-tree fallback using ScreenAgentLoop
+        if (!prefs.geminiApiKey.isNullOrBlank() && !JarvisAgentBus.isStopRequested()) {
+            val agentRes = screenAgentLoop.runGoal(
+                goal = fallbackGoal,
+                maxSteps = 5,
+                onSpeakUpdate = onSpeakUpdate
+            )
+            if (agentRes.success && (service.isComposerEmptyOrSent(message) || !service.hasComposerVisible())) {
+                return AutoSendOutcome.SENT
+            }
+            if (JarvisAgentBus.isStopRequested()) return AutoSendOutcome.STOPPED
+        }
+
+        onSpeakUpdate("Opened $appLabel, but Send wasn't confirmed.")
+        return AutoSendOutcome.FAILED
+    }
+
+    private fun resolveWhatsAppPackage(): String? {
+        val pm = appContext.packageManager
+        val candidates = listOf("com.whatsapp", "com.whatsapp.w4b")
+        return candidates.firstOrNull { pkg ->
+            runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
         }
     }
 

@@ -3,6 +3,8 @@ package com.adhdcompanion.focus.jarvis
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -219,18 +222,133 @@ class JarvisAccessibilityService : AccessibilityService() {
         return try {
             val matches = root.findAccessibilityNodeInfosByText(query).orEmpty()
             for (node in matches) {
-                var current: AccessibilityNodeInfo? = node
-                var clicked = false
-                while (current != null) {
-                    if (current.isClickable) {
-                        clicked = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        break
-                    }
-                    current = current.parent
-                }
-                if (clicked) return true
+                if (clickNodeOrParent(node)) return true
             }
             false
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    /**
+     * Returns true when a message composer / editable input field is visible in the active window.
+     */
+    fun hasComposerVisible(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        return try {
+            val composer = findComposerNode(root)
+            if (composer != null) {
+                @Suppress("DEPRECATION")
+                if (composer !== root) composer.recycle()
+                true
+            } else {
+                false
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    /**
+     * Injects English or Malayalam Unicode [text] into the active messaging composer.
+     * Tries `ACTION_SET_TEXT` first; if rejected or empty, falls back to `ClipboardManager`
+     * + `ACTION_PASTE` so Unicode scripts work reliably across WhatsApp and Messages.
+     */
+    fun injectTextIntoComposer(text: String): Boolean {
+        if (text.isBlank() || isSensitivePaymentScreenActive()) return false
+        val root = rootInActiveWindow ?: return false
+        return try {
+            val target = findComposerNode(root) ?: return false
+            try {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+
+                val setArgs = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+                if (setOk) {
+                    Log.i(TAG, "injectTextIntoComposer succeeded via ACTION_SET_TEXT len=${text.length}")
+                    return true
+                }
+
+                // Fallback: ClipboardManager + ACTION_PASTE (reliable for Malayalam Unicode)
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("kairos_msg", text))
+                    val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    Log.i(TAG, "injectTextIntoComposer paste fallback ok=$pasted len=${text.length}")
+                    return pasted
+                }
+                false
+            } finally {
+                @Suppress("DEPRECATION")
+                if (target !== root) target.recycle()
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    /**
+     * Reusable zero-tap auto-submit helper for messaging, chat, and post flows.
+     * Checks known WhatsApp / Messages send view IDs, generic `:id/send*` IDs, and
+     * bilingual content-desc/text labels (`"Send"`, `"Send message"`, `"അയയ്ക്കുക"`).
+     */
+    fun clickSendButton(): Boolean {
+        if (isSensitivePaymentScreenActive()) return false
+        val root = rootInActiveWindow ?: return false
+        return try {
+            // 1. Exact resource IDs (WhatsApp, WhatsApp Business, Google/Samsung/AOSP Messages)
+            for (viewId in SEND_VIEW_IDS) {
+                val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull().orEmpty()
+                for (node in nodes) {
+                    if (clickNodeOrParent(node)) {
+                        Log.i(TAG, "clickSendButton matched viewId=$viewId")
+                        return true
+                    }
+                }
+            }
+
+            // 2. Recursive scan for generic send IDs or bilingual labels ("Send", "അയയ്ക്കുക")
+            val match = findSendButtonNode(root)
+            if (match != null) {
+                val ok = clickNodeOrParent(match)
+                Log.i(TAG, "clickSendButton matched semantic node ok=$ok desc=${match.contentDescription} text=${match.text} id=${match.viewIdResourceName}")
+                @Suppress("DEPRECATION")
+                if (match !== root) match.recycle()
+                if (ok) return true
+            }
+            false
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    /**
+     * Returns `true` when the active composer appears empty/hint-only (or no longer holds
+     * [expectedText]), indicating a message was submitted rather than left sitting in a draft.
+     */
+    fun isComposerEmptyOrSent(expectedText: String): Boolean {
+        val probe = expectedText.trim().take(24).lowercase(Locale.ROOT)
+        if (probe.isEmpty()) return true
+        val root = rootInActiveWindow ?: return true
+        return try {
+            val composer = findComposerNode(root) ?: return true
+            try {
+                val current = composer.text?.toString()?.trim().orEmpty()
+                if (current.isEmpty()) return true
+                val lowerCurrent = current.lowercase(Locale.ROOT)
+                val isHint = COMPOSER_HINT_LABELS.any { lowerCurrent == it }
+                isHint || !lowerCurrent.contains(probe.take(min(probe.length, 10)))
+            } finally {
+                @Suppress("DEPRECATION")
+                if (composer !== root) composer.recycle()
+            }
         } finally {
             @Suppress("DEPRECATION")
             root.recycle()
@@ -264,23 +382,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun typeTextInFocusedField(text: String): Boolean {
-        if (isSensitivePaymentScreenActive()) return false
-        val root = rootInActiveWindow ?: return false
-        return try {
-            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findFirstEditable(root)
-                ?: return false
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            @Suppress("DEPRECATION")
-            focused.recycle()
-            ok
-        } finally {
-            @Suppress("DEPRECATION")
-            root.recycle()
-        }
+        return injectTextIntoComposer(text)
     }
 
     fun pressEnterOnFocusedField(): Boolean {
@@ -299,6 +401,63 @@ class JarvisAccessibilityService : AccessibilityService() {
             @Suppress("DEPRECATION")
             root.recycle()
         }
+    }
+
+    private fun clickNodeOrParent(start: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = start
+        while (current != null) {
+            if (current.isClickable && current.isEnabled) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+        }
+        return false
+    }
+
+    private fun findComposerNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        for (id in COMPOSER_VIEW_IDS) {
+            val matches = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull().orEmpty()
+            val first = matches.firstOrNull { it.isEditable || it.className?.contains("EditText") == true }
+                ?: matches.firstOrNull()
+            if (first != null) return first
+        }
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+    }
+
+    private fun findSendButtonNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val viewId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val text = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+
+        val idMatch = viewId.endsWith(":id/send") ||
+            viewId.endsWith(":id/send_button") ||
+            viewId.endsWith(":id/send_message_button") ||
+            viewId.endsWith(":id/send_btn") ||
+            viewId.contains("send_message")
+        val labelMatch = SEND_LABELS.any { label ->
+            desc == label || text == label ||
+                (desc.startsWith(label) && desc.length <= label.length + 12) ||
+                (text.startsWith(label) && text.length <= label.length + 8)
+        }
+
+        if ((idMatch || labelMatch) && !node.isEditable && node.isEnabled) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findSendButtonNode(child)
+            if (found != null) {
+                if (found !== child) {
+                    @Suppress("DEPRECATION")
+                    child.recycle()
+                }
+                return found
+            }
+            @Suppress("DEPRECATION")
+            child.recycle()
+        }
+        return null
     }
 
     private fun findFirstEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -334,9 +493,45 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "JarvisA11yService"
+
         @Volatile
         var instance: JarvisAccessibilityService? = null
             private set
+
+        private val COMPOSER_VIEW_IDS = listOf(
+            "com.whatsapp:id/entry",
+            "com.whatsapp.w4b:id/entry",
+            "com.google.android.apps.messaging:id/compose_message_text",
+            "com.android.mms:id/embedded_text_editor",
+            "com.samsung.android.messaging:id/editor_body"
+        )
+
+        private val SEND_VIEW_IDS = listOf(
+            "com.whatsapp:id/send",
+            "com.whatsapp.w4b:id/send",
+            "com.google.android.apps.messaging:id/send_message_button_icon",
+            "com.google.android.apps.messaging:id/send_message_button_container",
+            "com.android.mms:id/send_button_sms",
+            "com.samsung.android.messaging:id/send_button"
+        )
+
+        private val SEND_LABELS = listOf(
+            "send",
+            "send message",
+            "send sms",
+            "send mms",
+            "അയയ്ക്കുക"
+        )
+
+        private val COMPOSER_HINT_LABELS = listOf(
+            "message",
+            "type a message",
+            "text message",
+            "sms",
+            "mms",
+            "സന്ദേശം"
+        )
 
         private val PAYMENT_PACKAGE_HINTS = listOf(
             "upi", "nbu.paisa", "phonepe", "paytm", "bhim", "cred", "freecharge", "mobikwik", "bank"

@@ -18,6 +18,9 @@ android {
         versionName = "1.0.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val enableSherpaOnnx = (project.findProperty("enableSherpaOnnx") as? String)?.equals("true", ignoreCase = true) == true
+        buildConfigField("boolean", "ENABLE_SHERPA_ONNX", enableSherpaOnnx.toString())
     }
 
     buildTypes {
@@ -40,10 +43,11 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     androidResources {
-        noCompress += "tflite"
+        noCompress += listOf("tflite", "onnx")
     }
 
     packaging {
@@ -103,6 +107,9 @@ dependencies {
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
     implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
     implementation("com.google.guava:guava:32.1.3-android")
+
+    // Optional offline Sherpa-ONNX (sonnx) AAR/JAR dropped into app/libs/ by CI when enabled
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
     // Encrypted local storage for API keys
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

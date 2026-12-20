@@ -136,9 +136,29 @@ jobs:
           fi
           ls -lh app/src/main/assets/mobilefacenet.tflite
 
+      - name: Check / Prepare Sherpa-ONNX (sonnx) AAR
+        env:
+          SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL || secrets.SHERPA_ONNX_AAR_URL }}
+        run: |
+          mkdir -p app/libs
+          if [ -n "${SHERPA_ONNX_AAR_URL:-}" ] && ! ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
+            echo "Downloading Sherpa-ONNX AAR from configured SHERPA_ONNX_AAR_URL…"
+            curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}" || \
+              echo "::warning::Failed to download SHERPA_ONNX_AAR_URL; continuing with ENABLE_SHERPA_ONNX=false."
+          fi
+          if ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
+            echo "Found Sherpa-ONNX AAR in app/libs/ — enabling sonnx build flag."
+            ls -lh app/libs/sherpa-onnx*.aar
+            echo "ENABLE_SHERPA_ONNX_FLAG=true" >> "$GITHUB_ENV"
+          else
+            echo "No Sherpa-ONNX AAR in app/libs/ — building cleanly with ENABLE_SHERPA_ONNX=false."
+            echo "ENABLE_SHERPA_ONNX_FLAG=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Build debug APK
         run: |
           ANDROID_USER_HOME="$HOME/.android" gradle assembleDebug --stacktrace --no-build-cache \
+            -PenableSherpaOnnx="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
             -Pandroid.injected.signing.store.file="$HOME/.android/debug.keystore" \
             -Pandroid.injected.signing.store.password=android \
             -Pandroid.injected.signing.key.alias=androiddebugkey \
@@ -199,6 +219,7 @@ jobs:
           fi
 
           ANDROID_USER_HOME="$HOME/.android" gradle bundleRelease --stacktrace --no-build-cache \
+            -PenableSherpaOnnx="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
             -Pandroid.injected.signing.store.file="${KEYSTORE_FILE}" \
             -Pandroid.injected.signing.store.password="${STORE_PASS}" \
             -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \

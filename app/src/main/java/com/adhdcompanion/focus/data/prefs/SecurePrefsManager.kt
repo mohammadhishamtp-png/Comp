@@ -150,10 +150,38 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_CALL_SPEAKERPHONE, true)
         set(value) = prefs.edit().putBoolean(KEY_CALL_SPEAKERPHONE, value).apply()
 
+    /** Selected TTS engine mode: auto | sonnx | speechify | custom_http | android. */
+    var ttsEngineMode: String
+        get() = prefs.getString(KEY_TTS_ENGINE_MODE, TTS_ENGINE_AUTO) ?: TTS_ENGINE_AUTO
+        set(value) {
+            val normalized = when (value) {
+                TTS_ENGINE_AUTO, TTS_ENGINE_SONNX, TTS_ENGINE_SPEECHIFY,
+                TTS_ENGINE_CUSTOM_HTTP, TTS_ENGINE_ANDROID -> value
+                else -> TTS_ENGINE_AUTO
+            }
+            prefs.edit().putString(KEY_TTS_ENGINE_MODE, normalized).apply()
+        }
+
     /** When ON and online, prefer cloud Neural TTS (MP3/WAV cached) for all replies, not only Malayalam. */
     var preferNeuralCloudTts: Boolean
-        get() = prefs.getBoolean(KEY_PREFER_NEURAL_CLOUD_TTS, false)
+        get() = prefs.getBoolean(KEY_PREFER_NEURAL_CLOUD_TTS, true)
         set(value) = prefs.edit().putBoolean(KEY_PREFER_NEURAL_CLOUD_TTS, value).apply()
+
+    var speechifyEndpoint: String?
+        get() = prefs.getString(KEY_SPEECHIFY_ENDPOINT, DEFAULT_SPEECHIFY_ENDPOINT)?.trim()?.ifBlank { DEFAULT_SPEECHIFY_ENDPOINT }
+            ?: DEFAULT_SPEECHIFY_ENDPOINT
+        set(value) = prefs.edit().putString(
+            KEY_SPEECHIFY_ENDPOINT,
+            value?.trim()?.ifBlank { DEFAULT_SPEECHIFY_ENDPOINT } ?: DEFAULT_SPEECHIFY_ENDPOINT
+        ).apply()
+
+    var speechifyApiKey: String?
+        get() = prefs.getString(KEY_SPEECHIFY_API_KEY, null)?.trim()?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_SPEECHIFY_API_KEY, value?.trim()?.ifBlank { null }).apply()
+
+    var speechifyVoiceId: String?
+        get() = prefs.getString(KEY_SPEECHIFY_VOICE_ID, null)?.trim()?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_SPEECHIFY_VOICE_ID, value?.trim()?.ifBlank { null }).apply()
 
     var cloudTtsEndpoint: String?
         get() = prefs.getString(KEY_CLOUD_TTS_ENDPOINT, null)?.trim()?.ifBlank { null }
@@ -187,7 +215,26 @@ class SecurePrefsManager(context: Context) {
 
     fun hasGroqApiKey(): Boolean = !groqApiKey.isNullOrBlank()
 
-    fun hasCloudTtsConfig(): Boolean = !cloudTtsEndpoint.isNullOrBlank() && !cloudTtsApiKey.isNullOrBlank()
+    /** True when Speechify API key is configured directly OR via the legacy Custom Cloud TTS Speechify URL. */
+    fun hasSpeechifyConfig(): Boolean {
+        if (!speechifyApiKey.isNullOrBlank()) return true
+        val legacyUrl = cloudTtsEndpoint.orEmpty().lowercase()
+        return legacyUrl.contains("speechify.ai") && !cloudTtsApiKey.isNullOrBlank()
+    }
+
+    fun effectiveSpeechifyApiKey(): String? {
+        if (!speechifyApiKey.isNullOrBlank()) return speechifyApiKey
+        val legacyUrl = cloudTtsEndpoint.orEmpty().lowercase()
+        return if (legacyUrl.contains("speechify.ai")) cloudTtsApiKey else null
+    }
+
+    /** True when a non-Speechify custom HTTP endpoint + API key are configured. */
+    fun hasCustomHttpTtsConfig(): Boolean {
+        val url = cloudTtsEndpoint.orEmpty()
+        return url.isNotBlank() && !url.contains("speechify.ai", ignoreCase = true) && !cloudTtsApiKey.isNullOrBlank()
+    }
+
+    fun hasCloudTtsConfig(): Boolean = hasSpeechifyConfig() || hasCustomHttpTtsConfig()
 
     fun hasAnyCloudKey(): Boolean = hasGroqApiKey() || hasApiKey()
 
@@ -217,7 +264,11 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_JARVIS_FACE_EMBEDDING = "jarvis_enrolled_face_embedding"
         private const val KEY_STT_LANGUAGE_MODE = "jarvis_stt_language_mode"
         private const val KEY_CALL_SPEAKERPHONE = "jarvis_call_speakerphone_enabled"
+        private const val KEY_TTS_ENGINE_MODE = "jarvis_tts_engine_mode"
         private const val KEY_PREFER_NEURAL_CLOUD_TTS = "jarvis_prefer_neural_cloud_tts"
+        private const val KEY_SPEECHIFY_ENDPOINT = "jarvis_speechify_endpoint"
+        private const val KEY_SPEECHIFY_API_KEY = "jarvis_speechify_api_key"
+        private const val KEY_SPEECHIFY_VOICE_ID = "jarvis_speechify_voice_id"
         private const val KEY_CLOUD_TTS_ENDPOINT = "jarvis_cloud_tts_endpoint"
         private const val KEY_CLOUD_TTS_API_KEY = "jarvis_cloud_tts_api_key"
         private const val KEY_FALLBACK_PIN_SALT = "jarvis_fallback_pin_salt"
@@ -231,5 +282,14 @@ class SecurePrefsManager(context: Context) {
         const val STT_LANG_AUTO = "auto"
         const val STT_LANG_ML = "ml"
         const val STT_LANG_EN = "en"
+
+        const val TTS_ENGINE_AUTO = "auto"
+        const val TTS_ENGINE_SONNX = "sonnx"
+        const val TTS_ENGINE_SPEECHIFY = "speechify"
+        const val TTS_ENGINE_CUSTOM_HTTP = "custom_http"
+        const val TTS_ENGINE_ANDROID = "android"
+
+        const val DEFAULT_SPEECHIFY_ENDPOINT = "https://api.speechify.ai/v1/audio/speech"
+        const val SPEECHIFY_STREAM_ENDPOINT = "https://api.speechify.ai/v1/audio/stream"
     }
 }

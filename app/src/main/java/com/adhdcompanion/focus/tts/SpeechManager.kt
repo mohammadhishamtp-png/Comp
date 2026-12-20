@@ -332,7 +332,12 @@ class SpeechManager(
             val tempFile = File.createTempFile("gemini_tts_", ".$extension", context.cacheDir)
             FileOutputStream(tempFile).use { it.write(bytes) }
 
-            mediaPlayer?.release()
+            mediaPlayer?.let { old ->
+                mediaPlayer = null
+                runCatching { if (old.isPlaying) old.stop() }
+                runCatching { old.reset() }
+                runCatching { old.release() }
+            }
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -341,12 +346,18 @@ class SpeechManager(
                         .build()
                 )
                 setDataSource(tempFile.absolutePath)
-                setOnCompletionListener {
+                setOnCompletionListener { mp ->
                     tempFile.delete()
+                    runCatching { mp.reset() }
+                    runCatching { mp.release() }
+                    if (mediaPlayer === mp) mediaPlayer = null
                     onDone?.invoke()
                 }
-                setOnErrorListener { _, _, _ ->
+                setOnErrorListener { mp, _, _ ->
                     tempFile.delete()
+                    runCatching { mp.reset() }
+                    runCatching { mp.release() }
+                    if (mediaPlayer === mp) mediaPlayer = null
                     false
                 }
                 prepare()
