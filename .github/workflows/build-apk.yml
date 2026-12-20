@@ -140,12 +140,15 @@ jobs:
         env:
           SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL || secrets.SHERPA_ONNX_AAR_URL }}
         run: |
+          set -euo pipefail
           mkdir -p app/libs
           if [ -n "${SHERPA_ONNX_AAR_URL:-}" ] && ! ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
-            echo "Downloading Sherpa-ONNX AAR from configured SHERPA_ONNX_AAR_URL…"
-            if ! curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}" || [ ! -s app/libs/sherpa-onnx.aar ]; then
+            echo "Downloading Sherpa-ONNX AAR from configured SHERPA_ONNX_AAR_URL..."
+            curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}"
+            if [ ! -s app/libs/sherpa-onnx.aar ]; then
               rm -f app/libs/sherpa-onnx.aar
-              echo "::warning::Failed to download SHERPA_ONNX_AAR_URL; continuing with ENABLE_SHERPA_ONNX=false."
+              echo "::error::Downloaded app/libs/sherpa-onnx.aar is empty. Check SHERPA_ONNX_AAR_URL."
+              exit 1
             fi
           fi
           FOUND_AAR=$(find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c 2>/dev/null | head -n 1 || true)
@@ -157,6 +160,57 @@ jobs:
             echo "No Sherpa-ONNX AAR in app/libs/ — building cleanly with ENABLE_SHERPA_ONNX=false."
             echo "ENABLE_SHERPA_ONNX_FLAG=false" >> "$GITHUB_ENV"
           fi
+
+      - name: Download Sherpa-ONNX (sonnx) TTS Model
+        env:
+          SHERPA_ONNX_MODEL_URL: ${{ vars.SHERPA_ONNX_MODEL_URL || secrets.SHERPA_ONNX_MODEL_URL }}
+          SHERPA_ONNX_TOKENS_URL: ${{ vars.SHERPA_ONNX_TOKENS_URL || secrets.SHERPA_ONNX_TOKENS_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/tts_models
+          if [ -z "${SHERPA_ONNX_MODEL_URL:-}" ]; then
+            echo "SHERPA_ONNX_MODEL_URL is not configured; skipping sonnx TTS model bundling."
+            exit 0
+          fi
+          TMP_MODEL="/tmp/sonnx_model_download"
+          rm -f "${TMP_MODEL}"
+          echo "Downloading sonnx model from configured SHERPA_ONNX_MODEL_URL..."
+          curl -L -f -o "${TMP_MODEL}" "${SHERPA_ONNX_MODEL_URL}"
+          if [ ! -s "${TMP_MODEL}" ]; then
+            echo "::error::Downloaded sonnx model file is empty. Check SHERPA_ONNX_MODEL_URL."
+            exit 1
+          fi
+          case "${SHERPA_ONNX_MODEL_URL}" in
+            *.tar.bz2|*.tbz2)
+              tar -xjf "${TMP_MODEL}" -C app/src/main/assets/tts_models
+              ;;
+            *.tar.gz|*.tgz)
+              tar -xzf "${TMP_MODEL}" -C app/src/main/assets/tts_models
+              ;;
+            *.zip)
+              unzip -o "${TMP_MODEL}" -d app/src/main/assets/tts_models
+              ;;
+            *)
+              MODEL_NAME=$(basename "${SHERPA_ONNX_MODEL_URL%%\?*}")
+              cp "${TMP_MODEL}" "app/src/main/assets/tts_models/${MODEL_NAME}"
+              ;;
+          esac
+          rm -f "${TMP_MODEL}"
+          if [ -n "${SHERPA_ONNX_TOKENS_URL:-}" ]; then
+            echo "Downloading tokens.txt from configured SHERPA_ONNX_TOKENS_URL..."
+            curl -L -f -o app/src/main/assets/tts_models/tokens.txt "${SHERPA_ONNX_TOKENS_URL}"
+            if [ ! -s app/src/main/assets/tts_models/tokens.txt ]; then
+              echo "::error::Downloaded tokens.txt is empty. Check SHERPA_ONNX_TOKENS_URL."
+              exit 1
+            fi
+          fi
+          FOUND_ONNX=$(find app/src/main/assets/tts_models -name '*.onnx' -size +0c 2>/dev/null | head -n 1 || true)
+          if [ -z "${FOUND_ONNX}" ]; then
+            echo "::error::No non-empty .onnx model found in app/src/main/assets/tts_models after download."
+            exit 1
+          fi
+          echo "Bundled sonnx assets:"
+          find app/src/main/assets/tts_models -maxdepth 3 -ls
 
       - name: Build debug APK
         run: |

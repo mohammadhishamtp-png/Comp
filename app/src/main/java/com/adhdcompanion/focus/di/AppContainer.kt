@@ -13,6 +13,7 @@ import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
 import com.adhdcompanion.focus.jarvis.CallAgentManager
 import com.adhdcompanion.focus.jarvis.FaceAuthManager
 import com.adhdcompanion.focus.jarvis.GroqWhisperTranscriber
+import com.adhdcompanion.focus.jarvis.IntentFastPath
 import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.ScreenAgentLoop
 import com.adhdcompanion.focus.jarvis.SecurityGateManager
@@ -29,6 +30,8 @@ import com.adhdcompanion.focus.data.repository.FirestoreStudyGroupRepository
 import com.adhdcompanion.focus.data.repository.StudyGroupRepository
 import com.adhdcompanion.focus.data.repository.StudyRepository
 import com.adhdcompanion.focus.speech.SpeechRecognitionManager
+import com.adhdcompanion.focus.tts.AudioFocusCoordinator
+import com.adhdcompanion.focus.tts.CueManager
 import com.adhdcompanion.focus.tts.SpeechManager
 import com.adhdcompanion.focus.tts.TtsManager
 import com.google.firebase.firestore.FirebaseFirestore
@@ -104,12 +107,36 @@ class AppContainer(context: Context) {
         HybridDoubtEngine(appContext, prefs, localLiteRtEngine)
     }
 
+    val audioFocusCoordinator: AudioFocusCoordinator by lazy {
+        AudioFocusCoordinator(appContext)
+    }
+
+    val cueManager: CueManager by lazy {
+        CueManager(prefs)
+    }
+
+    val intentFastPath: IntentFastPath by lazy {
+        IntentFastPath(appContext)
+    }
+
     val ttsManager: TtsManager by lazy {
-        TtsManager(appContext, prefs)
+        TtsManager(
+            context = appContext,
+            prefs = prefs,
+            audioFocusCoordinator = audioFocusCoordinator,
+            cueManager = cueManager
+        )
     }
 
     val speechManager: SpeechManager by lazy {
-        SpeechManager(appContext, geminiRepository, prefs, ttsManager)
+        SpeechManager(
+            context = appContext,
+            geminiRepository = geminiRepository,
+            prefs = prefs,
+            ttsManager = ttsManager,
+            audioFocusCoordinator = audioFocusCoordinator,
+            cueManager = cueManager
+        )
     }
 
     val speechRecognitionManager: SpeechRecognitionManager by lazy {

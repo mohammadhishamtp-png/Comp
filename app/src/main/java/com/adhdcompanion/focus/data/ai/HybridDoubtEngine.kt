@@ -620,9 +620,9 @@ class HybridDoubtEngine(
 
     companion object {
         private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-        private const val GROQ_MODEL = "openai/gpt-oss-120b"
-        private const val GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
-        private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
+        private const val GROQ_MODEL = AiModelConfig.GROQ_PRIMARY_MODEL
+        private const val GROQ_FALLBACK_MODEL = AiModelConfig.GROQ_BACKUP_MODEL
+        private const val GEMINI_MODEL = AiModelConfig.GEMINI_VISION_FAST_MODEL
 
         private const val SYSTEM_PROMPT_CONCISE =
             "Calm ADHD study tutor. No fluff, no guilt. Reply using ONLY these 3 headers:\n" +

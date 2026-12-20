@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,6 +26,7 @@ import com.adhdcompanion.focus.App
 import com.adhdcompanion.focus.MainActivity
 import com.adhdcompanion.focus.R
 import com.adhdcompanion.focus.data.ai.ActionRouteResult
+import com.adhdcompanion.focus.data.ai.AiModelConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,21 +34,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Zero-tick continuous foreground voice listener (`FOREGROUND_SERVICE_MICROPHONE`)
  * optimized for Hisham's 4GB RAM Redmi Pad SE 4G.
  *
- * Primary STT: Groq Whisper (`whisper-large-v3-turbo`, Auto EN+ML / ML / EN) via [GroqWhisperTranscriber]
- * with AudioRecord (16kHz mono PCM, RMS VAD, 1200ms silence cutoff) — zero start/stop chime.
- *
- * Fallback STT (offline / Whisper error): Android [SpeechRecognizer] (`en-IN` / `ml-IN`,
- * `LANGUAGE_MODEL_FREE_FORM`, `EXTRA_PREFER_OFFLINE = false`, confidence >= 0.45f except
- * critical stop/cancel/lock commands). Briefly mutes STREAM_NOTIFICATION & STREAM_SYSTEM
- * around `startListening()` and restores them promptly without ever muting STREAM_MUSIC.
- *
- * Includes 500ms post-TTS cooldown (started strictly after playback finishes), 650–1000ms
- * error backoff, barge-in, 6-turn rolling conversation context, and a global STOP AGENT kill-switch.
+ * Audio & safety invariants:
+ * - Never calls `setRingerMode`, `setStreamVolume`, `setStreamMute`, or `setInterruptionFilter`.
+ *   (Silent/DND changes are allowed ONLY in `JarvisActionExecutor.handleSetSilentMode` on explicit
+ *   user command.)
+ * - Uses [IntentFastPath] BEFORE calling the Groq `ActionRouter` LLM.
+ * - Isolates every voice turn with [activeTurnId] so stale STT/LLM/TTS callbacks are dropped.
+ * - Optional soft capture tick plays strictly through [com.adhdcompanion.focus.tts.CueManager]
+ *   (default OFF, never while `AudioRecord` is starting/active or during TTS cooldown).
  */
 class JarvisForegroundService : Service() {
 
@@ -61,19 +60,16 @@ class JarvisForegroundService : Service() {
     private var activeCommandJob: Job? = null
     private var isServiceActive = false
     private var isRestartScheduled = false
-
-    private var audioManager: AudioManager? = null
-    private var savedNotificationVolume: Int? = null
-    private var savedSystemVolume: Int? = null
+    private val activeTurnId = AtomicLong(0L)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         ensureNotificationChannel()
         acquireWakeLock()
         JarvisAgentBus.registerActiveAgentCanceller {
+            activeTurnId.incrementAndGet()
             activeCommandJob?.cancel()
             activeCommandJob = null
             cancelActiveListening()
@@ -86,12 +82,11 @@ class JarvisForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP_AGENT -> {
                 Log.i(TAG, "ACTION_STOP_AGENT received")
+                val stopTurn = activeTurnId.incrementAndGet()
                 JarvisAgentBus.requestStop()
                 val container = (application as App).container
                 container.speechManager.stopSpeaking()
-                container.speechManager.speakSmart("Stopped.", forceLocal = true) {
-                    scheduleRearm(POST_TTS_COOLDOWN_MS)
-                }
+                speakThenRearm("Stopped.", turnId = stopTurn, forceLocal = true)
                 return START_STICKY
             }
             ACTION_STOP_SERVICE -> {
@@ -124,8 +119,8 @@ class JarvisForegroundService : Service() {
             it.copy(isServiceRunning = true, statusText = "Listening continuously.")
         }
         if (!wasRunning) {
-            // Initial wake greeting uses local TTS for zero-latency response
-            speakThenRearm("Listening, Hisham.", forceLocal = true)
+            val wakeTurn = activeTurnId.incrementAndGet()
+            speakThenRearm("Listening, Hisham.", turnId = wakeTurn, forceLocal = true)
         } else {
             startListeningNow()
         }
@@ -146,6 +141,7 @@ class JarvisForegroundService : Service() {
     }
 
     private fun triggerBargeIn() {
+        activeTurnId.incrementAndGet()
         val container = (application as App).container
         container.speechManager.stopSpeaking()
         JarvisAgentBus.updateState { it.copy(isSpeaking = false, statusText = "Listening…") }
@@ -158,6 +154,13 @@ class JarvisForegroundService : Service() {
         cancelActiveListening()
 
         val container = (application as App).container
+        // Optional cue tick strictly gated on default-OFF pref + post-TTS cooldown + mic idle
+        container.cueManager.playCaptureTickIfAllowed(
+            isAudioRecordStartingOrActive = container.groqWhisperTranscriber.isStartingOrRecording,
+            isTtsSpeaking = container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking,
+            cooldownMs = POST_TTS_COOLDOWN_MS
+        )
+
         if (!preferFallback && container.groqWhisperTranscriber.isAvailable()) {
             startWhisperCapture()
         } else {
@@ -167,10 +170,11 @@ class JarvisForegroundService : Service() {
 
     private fun startWhisperCapture() {
         val container = (application as App).container
+        val listenEpoch = activeTurnId.get()
         whisperJob = serviceScope.launch {
             val result = container.groqWhisperTranscriber.listenAndTranscribe(
                 onSpeechStarted = {
-                    if (JarvisAgentBus.state.value.isSpeaking) {
+                    if (container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking) {
                         Log.i(TAG, "Barge-in detected during Whisper capture; stopping TTS.")
                         container.speechManager.stopSpeaking()
                         JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
@@ -181,11 +185,16 @@ class JarvisForegroundService : Service() {
                 }
             )
 
-            if (!isServiceActive) return@launch
+            if (!isServiceActive || listenEpoch != activeTurnId.get()) return@launch
             when (result) {
                 is WhisperResult.Transcript -> {
-                    Log.i(TAG, "Whisper transcript accepted: \"${result.text}\"")
-                    handleRecognizedUtterance(result.text)
+                    val langLabel = "w:${result.whisperLangHint ?: "auto"}/${result.fallbackLocale}"
+                    Log.i(TAG, "Whisper transcript accepted: \"${result.text}\" ($langLabel)")
+                    handleRecognizedUtterance(result.text, langLabel)
+                }
+                is WhisperResult.FilteredHallucination -> {
+                    Log.i(TAG, "Whisper hallucination ignored: \"${result.rawText}\"")
+                    scheduleRearm(260L)
                 }
                 is WhisperResult.NoSpeech -> {
                     Log.d(TAG, "Whisper returned NoSpeech; re-arming.")
@@ -218,35 +227,36 @@ class JarvisForegroundService : Service() {
             return
         }
         destroyRecognizer()
-        muteSystemBeepStreamsBriefly()
+
+        val container = (application as App).container
+        val langSpec = AiModelConfig.resolveSttLanguage(container.prefs.sttLanguageMode)
+        val listenEpoch = activeTurnId.get()
 
         val rec = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = true) }
             }
 
             override fun onBeginningOfSpeech() {
-                val container = (application as App).container
-                if (JarvisAgentBus.state.value.isSpeaking) {
+                if (container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking) {
                     container.speechManager.stopSpeaking()
                     JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = false) }
+                if (!isServiceActive || listenEpoch != activeTurnId.get()) return
+
                 val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                 val text = candidates.firstOrNull()?.trim().orEmpty()
                 val confidence = scores?.firstOrNull() ?: 1.0f
 
-                Log.i(TAG, "SpeechRecognizer raw transcript=\"$text\" confidence=$confidence candidates=${candidates.size}")
+                Log.i(TAG, "SpeechRecognizer raw transcript=\"$text\" locale=${langSpec.fallbackLocale} confidence=$confidence")
                 if (text.isBlank()) {
-                    Log.w(TAG, "SpeechRecognizer returned empty transcript; re-arming.")
                     scheduleRearm(NO_MATCH_BACKOFF_MS)
                     return
                 }
@@ -255,16 +265,16 @@ class JarvisForegroundService : Service() {
                     text.lowercase(Locale.ROOT).contains(kw)
                 }
                 if (confidence < MIN_CONFIDENCE_SCORE && !isCriticalCommand) {
-                    Log.w(TAG, "SpeechRecognizer dropped low-confidence transcript ($confidence < $MIN_CONFIDENCE_SCORE): \"$text\"")
+                    Log.w(TAG, "Dropped low-confidence transcript ($confidence < $MIN_CONFIDENCE_SCORE): \"$text\"")
                     scheduleRearm(NO_MATCH_BACKOFF_MS)
                     return
                 }
-                handleRecognizedUtterance(text)
+                handleRecognizedUtterance(text, "sr:${langSpec.fallbackLocale}")
             }
 
             override fun onError(error: Int) {
-                restoreSystemBeepStreams()
                 JarvisAgentBus.updateState { it.copy(isListening = false) }
+                if (!isServiceActive || listenEpoch != activeTurnId.get()) return
                 Log.w(TAG, "SpeechRecognizer error code=$error")
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
@@ -289,89 +299,119 @@ class JarvisForegroundService : Service() {
                     ?.firstOrNull()
                     .orEmpty()
                 if (partial.isNotBlank() && JarvisAgentBus.state.value.isSpeaking) {
-                    (application as App).container.speechManager.stopSpeaking()
+                    container.speechManager.stopSpeaking()
                     JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
                 }
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        val sttLocale = if (
-            (application as App).container.prefs.sttLanguageMode ==
-            com.adhdcompanion.focus.data.prefs.SecurePrefsManager.STT_LANG_ML
-        ) {
-            "ml-IN"
-        } else {
-            "en-IN"
-        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, sttLocale)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, langSpec.fallbackLocale)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         runCatching { rec.startListening(intent) }
-            .onFailure {
-                restoreSystemBeepStreams()
-                scheduleRearm(BUSY_BACKOFF_MS)
-            }
+            .onFailure { scheduleRearm(BUSY_BACKOFF_MS) }
     }
 
-    private fun muteSystemBeepStreamsBriefly() {
-        val am = audioManager ?: return
-        runCatching {
-            if (savedNotificationVolume == null) {
-                savedNotificationVolume = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-            }
-            if (savedSystemVolume == null) {
-                savedSystemVolume = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
-            }
-            // Never mute STREAM_MUSIC so TTS remains audible.
-            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
-            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
-        }
-    }
+    private fun handleRecognizedUtterance(utterance: String, langLabel: String) {
+        val turnId = activeTurnId.incrementAndGet()
+        val container = (application as App).container
+        container.speechManager.stopSpeaking()
+        activeCommandJob?.cancel()
 
-    private fun restoreSystemBeepStreams() {
-        val am = audioManager ?: return
-        runCatching {
-            savedNotificationVolume?.let { vol ->
-                am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, vol, 0)
-                savedNotificationVolume = null
-            }
-            savedSystemVolume?.let { vol ->
-                am.setStreamVolume(AudioManager.STREAM_SYSTEM, vol, 0)
-                savedSystemVolume = null
-            }
-        }
-    }
-
-    private fun handleRecognizedUtterance(utterance: String) {
         val low = utterance.lowercase(Locale.ROOT).trim()
         if (STOP_PHRASES.any { low == it || low.startsWith("$it ") }) {
             JarvisAgentBus.requestStop()
-            speakThenRearm("Stopped.")
+            JarvisAgentBus.updateState {
+                it.copy(
+                    turnId = turnId,
+                    lastSttRaw = utterance,
+                    lastSttLangLabel = langLabel,
+                    lastActionWireName = "stop_agent",
+                    debugLine = buildDebugLine(utterance, langLabel, "stop_agent", "Stopped.")
+                )
+            }
+            speakThenRearm("Stopped.", turnId = turnId, forceLocal = true)
             return
         }
 
-        val container = (application as App).container
-        activeCommandJob?.cancel()
         activeCommandJob = serviceScope.launch {
             JarvisAgentBus.clearStop()
             JarvisAgentBus.updateState {
-                it.copy(isRouting = true, statusText = "Thinking…")
+                it.copy(
+                    turnId = turnId,
+                    isRouting = true,
+                    lastSttRaw = utterance,
+                    lastSttLangLabel = langLabel,
+                    debugLine = buildDebugLine(utterance, langLabel, "routing…", ""),
+                    statusText = "Thinking…"
+                )
             }
 
+            // 1. Deterministic EN / Malayalam / Manglish fast-path BEFORE any LLM call
+            val fastCommand = container.intentFastPath.match(utterance)
+            if (fastCommand != null) {
+                if (fastCommand.params.goal == "stop_agent") {
+                    JarvisAgentBus.requestStop()
+                    if (turnId != activeTurnId.get()) return@launch
+                    JarvisAgentBus.updateState {
+                        it.copy(
+                            isRouting = false,
+                            lastActionWireName = "fast:stop",
+                            lastReply = "Stopped.",
+                            debugLine = buildDebugLine(utterance, langLabel, "fast:stop", "Stopped."),
+                            statusText = "Stopped."
+                        )
+                    }
+                    speakThenRearm("Stopped.", turnId = turnId, forceLocal = true)
+                    return@launch
+                }
+
+                val result = container.jarvisActionExecutor.execute(
+                    command = fastCommand,
+                    onSpeakUpdate = { updateText ->
+                        if (turnId == activeTurnId.get()) {
+                            container.speechManager.speakSmart(updateText, forceLocal = true, turnId = turnId)
+                        }
+                    }
+                )
+                if (turnId != activeTurnId.get()) return@launch
+                val actionLabel = "fast:${result.action.wireName}"
+                JarvisAgentBus.recordTurn(utterance, result.spokenReply)
+                JarvisAgentBus.updateState {
+                    it.copy(
+                        isRouting = false,
+                        lastActionWireName = actionLabel,
+                        lastReply = result.spokenReply,
+                        needsAccessibility = result.needsAccessibilitySettings,
+                        debugLine = buildDebugLine(utterance, langLabel, actionLabel, result.spokenReply),
+                        statusText = result.spokenReply
+                    )
+                }
+                speakThenRearm(result.spokenReply, turnId = turnId)
+                return@launch
+            }
+
+            // 2. LLM routing via Groq ActionRouter
             val history = JarvisAgentBus.getFormattedHistory()
-            when (val route = container.actionRouter.route(utterance, historySummary = history)) {
+            val route = container.actionRouter.route(utterance, historySummary = history)
+            if (turnId != activeTurnId.get()) return@launch
+
+            when (route) {
                 is ActionRouteResult.Action -> {
                     val result = container.jarvisActionExecutor.execute(
                         command = route.command,
                         onSpeakUpdate = { updateText ->
-                            container.speechManager.speakSmart(updateText, forceLocal = true)
+                            if (turnId == activeTurnId.get()) {
+                                container.speechManager.speakSmart(updateText, forceLocal = true, turnId = turnId)
+                            }
                         }
                     )
+                    if (turnId != activeTurnId.get()) return@launch
                     JarvisAgentBus.recordTurn(utterance, result.spokenReply)
                     JarvisAgentBus.updateState {
                         it.copy(
@@ -379,10 +419,11 @@ class JarvisForegroundService : Service() {
                             lastActionWireName = result.action.wireName,
                             lastReply = result.spokenReply,
                             needsAccessibility = result.needsAccessibilitySettings,
+                            debugLine = buildDebugLine(utterance, langLabel, result.action.wireName, result.spokenReply),
                             statusText = result.spokenReply
                         )
                     }
-                    speakThenRearm(result.spokenReply)
+                    speakThenRearm(result.spokenReply, turnId = turnId)
                 }
 
                 is ActionRouteResult.PlainText -> {
@@ -390,31 +431,55 @@ class JarvisForegroundService : Service() {
                     JarvisAgentBus.updateState {
                         it.copy(
                             isRouting = false,
-                            lastActionWireName = null,
+                            lastActionWireName = "speak_only",
                             lastReply = route.text,
+                            debugLine = buildDebugLine(utterance, langLabel, "speak_only", route.text),
                             statusText = route.text
                         )
                     }
-                    speakThenRearm(route.text)
+                    speakThenRearm(route.text, turnId = turnId)
                 }
 
                 is ActionRouteResult.Unavailable -> {
                     val msg = "I'm having trouble connecting right now."
                     JarvisAgentBus.updateState {
-                        it.copy(isRouting = false, statusText = msg)
+                        it.copy(
+                            isRouting = false,
+                            lastActionWireName = "unavailable",
+                            debugLine = buildDebugLine(utterance, langLabel, "unavailable", msg),
+                            statusText = msg
+                        )
                     }
-                    speakThenRearm(msg, forceLocal = true)
+                    speakThenRearm(msg, turnId = turnId, forceLocal = true)
                 }
             }
         }
     }
 
-    private fun speakThenRearm(text: String, forceLocal: Boolean = false) {
+    private fun buildDebugLine(sttRaw: String, langLabel: String, action: String, ttsFinal: String): String {
+        val rawShort = sttRaw.replace('\n', ' ').trim().take(48)
+        val ttsShort = ttsFinal.replace('\n', ' ').trim().take(48)
+        return "$rawShort [$langLabel] | $action | $ttsShort"
+    }
+
+    private fun speakThenRearm(text: String, turnId: Long, forceLocal: Boolean = false) {
+        if (turnId != activeTurnId.get()) return
         val container = (application as App).container
-        JarvisAgentBus.updateState { it.copy(isSpeaking = true) }
-        container.speechManager.speakSmart(text, forceLocal = forceLocal) {
+        JarvisAgentBus.updateState {
+            it.copy(
+                isSpeaking = true,
+                lastTtsFinal = text,
+                debugLine = buildDebugLine(
+                    sttRaw = it.lastSttRaw.orEmpty(),
+                    langLabel = it.lastSttLangLabel.orEmpty(),
+                    action = it.lastActionWireName.orEmpty(),
+                    ttsFinal = text
+                )
+            )
+        }
+        container.speechManager.speakSmart(text, forceLocal = forceLocal, turnId = turnId) {
+            if (turnId != activeTurnId.get()) return@speakSmart
             JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
-            // 500ms cooldown prevents self-listening after MediaPlayer or local TTS finishes.
             scheduleRearm(POST_TTS_COOLDOWN_MS)
         }
     }
@@ -436,7 +501,6 @@ class JarvisForegroundService : Service() {
     }
 
     private fun destroyRecognizer() {
-        restoreSystemBeepStreams()
         recognizer?.let { rec ->
             runCatching { rec.stopListening() }
             runCatching { rec.destroy() }
@@ -454,6 +518,7 @@ class JarvisForegroundService : Service() {
 
     private fun stopSelfCleanly() {
         isServiceActive = false
+        activeTurnId.incrementAndGet()
         JarvisAgentBus.requestStop()
         cancelActiveListening()
         JarvisAgentBus.updateState {
@@ -513,9 +578,9 @@ class JarvisForegroundService : Service() {
 
     override fun onDestroy() {
         isServiceActive = false
+        activeTurnId.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         cancelActiveListening()
-        restoreSystemBeepStreams()
         activeCommandJob?.cancel()
         serviceScope.cancel()
         JarvisAgentBus.registerActiveAgentCanceller(null)

@@ -28,6 +28,7 @@ enum class JarvisActionType(val wireName: String) {
     SEND_SMS("send_sms"),
     PLACE_CALL("place_call"),
     SCREEN_AGENT("screen_agent"),
+    SET_SILENT_MODE("set_silent_mode"),
     SPEAK_ONLY("speak_only");
 
     companion object {
@@ -52,7 +53,8 @@ data class JarvisActionParams(
     val spokenMessage: String = "",
     val goal: String = "",
     val filename: String = "",
-    val useTermux: Boolean = false
+    val useTermux: Boolean = false,
+    val silentEnabled: Boolean = false
 )
 
 data class JarvisActionCommand(
@@ -236,6 +238,9 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
                 filename = paramsObj.optString("filename"),
                 useTermux = paramsObj?.get("use_termux")?.takeIf { !it.isJsonNull }?.let {
                     runCatching { it.asBoolean }.getOrDefault(false)
+                } ?: false,
+                silentEnabled = paramsObj?.get("silent_enabled")?.takeIf { !it.isJsonNull }?.let {
+                    runCatching { it.asBoolean }.getOrDefault(false)
                 } ?: false
             )
             val reply = obj.optString("reply").ifBlank { "On it." }
@@ -250,8 +255,8 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
 
     companion object {
         private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-        const val PRIMARY_MODEL = "openai/gpt-oss-120b"
-        const val FALLBACK_MODEL = "openai/gpt-oss-20b"
+        const val PRIMARY_MODEL = AiModelConfig.GROQ_PRIMARY_MODEL
+        const val FALLBACK_MODEL = AiModelConfig.GROQ_BACKUP_MODEL
         const val ROUTING_TEMPERATURE = 0.2
 
         private const val SYSTEM_PROMPT = """
@@ -263,7 +268,7 @@ If the request is a normal knowledge, study, math, coding, or chat question, res
 
 If the request asks to perform ANY device, calling, web, file, messaging, payment, Termux, or multi-step screen action, respond with ONLY ONE strict JSON object (no markdown fences, no extra prose):
 {
-  "action": "open_app | lock_device | pay_upi | run_termux | open_url | browse_and_download | auto_task | find_file | place_call | send_voice_note | send_whatsapp | send_sms | screen_agent | speak_only",
+  "action": "open_app | lock_device | pay_upi | run_termux | open_url | browse_and_download | auto_task | find_file | place_call | send_voice_note | send_whatsapp | send_sms | screen_agent | set_silent_mode | speak_only",
   "params": {
     "app_name": "",
     "upi_id": "",
@@ -278,13 +283,15 @@ If the request asks to perform ANY device, calling, web, file, messaging, paymen
     "spoken_message": "",
     "goal": "",
     "filename": "",
-    "use_termux": false
+    "use_termux": false,
+    "silent_enabled": false
   },
   "reply": "Short natural spoken confirmation under 12 words (no forced name)"
 }
 
 Rules:
 - For calling someone ("call mom", "umma-ne vilikku", "call John and say I'm late") use "place_call" with contact_or_number and optional spoken_message.
+- For explicit silent/DND requests ("silent mode on/off") use "set_silent_mode" with silent_enabled=true/false.
 - For web downloads ("open this site, find the PDF, download it") use "browse_and_download" with url + query/filename. Set use_termux=true if yt-dlp, curl, video download, or Termux is mentioned.
 - For multi-step on-screen app control use "screen_agent" or "auto_task" with goal describing what to achieve.
 - For Termux scripts/commands ALWAYS use ~/storage/ paths, never /sdcard.

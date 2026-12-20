@@ -16,20 +16,27 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Dedicated offline `sonnx` / Sherpa-ONNX TTS engine slot.
+ * Offline Sherpa-ONNX (`sonnx`) TTS engine isolated behind [SherpaTtsBackend].
  *
- * Design:
- * - Gated cleanly behind `BuildConfig.ENABLE_SHERPA_ONNX` and runtime reflective binding to
- *   `com.k2fsa.sherpa.onnx.OfflineTts`, so GitHub Actions builds succeed cleanly even before
- *   the `sherpa-onnx` AAR or Malayalam/English ONNX model weights are installed.
- * - Looks for external model bundles under `filesDir/tts_models/` (each directory or flat folder
- *   containing `*.onnx` + `tokens.txt`, optionally `data_dir`/espeak-ng-data or `lexicon.txt`).
- *   No unverified weights are bundled inside the APK.
- * - Supports instant cancellation via [stopSpeaking] across synthesis and `AudioTrack` playback.
+ * Guarantees:
+ * - Zero hard references to `com.k2fsa.sherpa.onnx.*`; falls back to [NoOpSherpaTtsBackend]
+ *   when `BuildConfig.ENABLE_SHERPA_ONNX` is false or the AAR is absent.
+ * - Copies any bundled `assets/tts_models/` files into `filesDir/tts_models/` on first run
+ *   off the main thread.
+ * - Supports separate English and Malayalam `.onnx` + `tokens.txt` bundles; if no Malayalam
+ *   model exists, [isReadyForLanguage] returns `false` so Malayalam routes to Android TTS `ml-IN`.
+ * - Reports exact status strings required by Settings:
+ *   `"not compiled (ENABLE_SHERPA_ONNX=false)"`
+ *   `"compiled, 0 models in filesDir/tts_models/"`
+ *   `"ready: <model name>"`
+ *   `"load failed: <short reason>"`
+ * - Cancels synthesis threads AND `AudioTrack` immediately inside [stopSpeaking].
  */
 class SherpaTtsEngine(context: Context) {
 
@@ -38,9 +45,23 @@ class SherpaTtsEngine(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val cancelFlag = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
+    private val assetsCopyAttempted = AtomicBoolean(false)
+
+    @Volatile
+    private var lastLoadError: String? = null
 
     private var activeJob: Job? = null
     private var activeAudioTrack: AudioTrack? = null
+
+    private val backend: SherpaTtsBackend by lazy {
+        if (!BuildConfig.ENABLE_SHERPA_ONNX) {
+            NoOpSherpaTtsBackend
+        } else {
+            ReflectiveSherpaTtsBackend.createOrNoOp { reason ->
+                lastLoadError = reason.take(64)
+            }
+        }
+    }
 
     val modelsDir: File
         get() = File(appContext.filesDir, MODELS_DIR_NAME)
@@ -50,91 +71,130 @@ class SherpaTtsEngine(context: Context) {
         val runtimeLinked: Boolean,
         val modelCount: Int,
         val hasUsableBundle: Boolean,
-        val modelsDirPath: String,
+        val hasMalayalamModel: Boolean,
+        val readyModelName: String?,
         val summary: String
     )
 
-    /**
-     * Checks whether the `sonnx` runtime AAR is present in this build.
-     */
-    fun isRuntimeLibraryPresent(): Boolean {
-        return runCatching {
-            Class.forName(SHERPA_OFFLINE_TTS_CLASS)
-            true
-        }.getOrDefault(false)
+    init {
+        ensureBundledModelsCopiedAsync()
     }
 
     /**
-     * Lists discovered `.onnx` voice models placed in `filesDir/tts_models/`.
+     * Copies any model files bundled under `assets/tts_models/` into `filesDir/tts_models/`
+     * on first run, strictly off the main thread.
      */
+    fun ensureBundledModelsCopiedAsync(onComplete: (() -> Unit)? = null) {
+        if (!assetsCopyAttempted.compareAndSet(false, true)) {
+            onComplete?.invoke()
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                copyAssetDirRecursive(MODELS_DIR_NAME, modelsDir)
+            }.onFailure { err ->
+                Log.w(TAG, "Asset copy from assets/$MODELS_DIR_NAME skipped/failed: ${err.message}")
+            }
+            mainHandler.post { onComplete?.invoke() }
+        }
+    }
+
+    private fun copyAssetDirRecursive(assetPath: String, targetDir: File) {
+        val entries = appContext.assets.list(assetPath).orEmpty()
+        if (entries.isEmpty()) return
+        if (!targetDir.exists()) targetDir.mkdirs()
+
+        for (entry in entries) {
+            val childAsset = "$assetPath/$entry"
+            val subEntries = appContext.assets.list(childAsset).orEmpty()
+            val outFile = File(targetDir, entry)
+            if (subEntries.isNotEmpty()) {
+                copyAssetDirRecursive(childAsset, outFile)
+            } else if (!outFile.exists() || outFile.length() == 0L) {
+                appContext.assets.open(childAsset).use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                Log.i(TAG, "Copied bundled sonnx asset to ${outFile.absolutePath} (${outFile.length()} bytes)")
+            }
+        }
+    }
+
+    fun isRuntimeLibraryPresent(): Boolean = BuildConfig.ENABLE_SHERPA_ONNX && backend.isRuntimeLinked
+
     fun listInstalledModels(): List<File> {
         val root = modelsDir
         if (!root.exists()) return emptyList()
         return root.walkTopDown()
-            .maxDepth(3)
-            .filter { it.isFile && it.extension.equals("onnx", ignoreCase = true) }
-            .sortedBy { it.name.lowercase() }
+            .maxDepth(4)
+            .filter { it.isFile && it.extension.equals("onnx", ignoreCase = true) && it.length() > 0L }
+            .sortedBy { it.name.lowercase(Locale.US) }
             .toList()
     }
 
     /**
-     * Returns `true` only when the `sonnx` library is compiled/linked AND a usable
-     * `.onnx` + `tokens.txt` model bundle exists under `filesDir/tts_models/`.
+     * Returns `true` only when compiled + AAR linked + matching usable `.onnx` + `tokens.txt`
+     * bundle exists. When [preferMalayalam] is `true`, returns `false` if no Malayalam model
+     * is installed so Malayalam routes cleanly to Android TTS `ml-IN`.
      */
     fun isReadyForLanguage(preferMalayalam: Boolean): Boolean {
-        if (!BuildConfig.ENABLE_SHERPA_ONNX && !isRuntimeLibraryPresent()) {
-            return false
-        }
-        return findBestModelBundle(preferMalayalam) != null && isRuntimeLibraryPresent()
+        if (!isRuntimeLibraryPresent()) return false
+        return findBestModelBundle(preferMalayalam, strictLanguageMatch = preferMalayalam) != null
     }
 
     fun getStatus(): SonnxStatus {
         val compiled = BuildConfig.ENABLE_SHERPA_ONNX
-        val hasLib = isRuntimeLibraryPresent()
+        val runtimeLinked = if (compiled) backend.isRuntimeLinked else false
         val models = listInstalledModels()
-        val usable = findBestModelBundle(preferMalayalam = true) != null
+        val anyBundle = findBestModelBundle(preferMalayalam = false, strictLanguageMatch = false)
+        val mlBundle = findBestModelBundle(preferMalayalam = true, strictLanguageMatch = true)
+
         val summary = when {
-            !compiled && !hasLib ->
-                "sonnx: not compiled (ENABLE_SHERPA_ONNX=false). Models: ${models.size}."
-            compiled && !hasLib ->
-                "sonnx: compiled flag ON, AAR stubbed/missing. Models: ${models.size}."
-            !usable ->
-                "sonnx: compiled & ready; add .onnx + tokens.txt in filesDir/$MODELS_DIR_NAME/ (found ${models.size} .onnx)."
-            else ->
-                "sonnx: compiled & model ready (${models.size} .onnx in filesDir/$MODELS_DIR_NAME/)."
+            !compiled -> "not compiled (ENABLE_SHERPA_ONNX=false)"
+            !runtimeLinked -> "load failed: ${lastLoadError ?: "sherpa-onnx AAR missing"}"
+            models.isEmpty() || anyBundle == null -> "compiled, 0 models in filesDir/tts_models/"
+            lastLoadError != null -> "load failed: ${lastLoadError!!.take(60)}"
+            else -> "ready: ${anyBundle.modelFile.name}"
         }
+
         return SonnxStatus(
             compiled = compiled,
-            runtimeLinked = hasLib,
+            runtimeLinked = runtimeLinked,
             modelCount = models.size,
-            hasUsableBundle = usable,
-            modelsDirPath = modelsDir.absolutePath,
+            hasUsableBundle = anyBundle != null,
+            hasMalayalamModel = mlBundle != null,
+            readyModelName = anyBundle?.modelFile?.name,
             summary = summary
         )
     }
 
     fun statusSummary(): String = getStatus().summary
 
-    /**
-     * Synthesizes and plays [text] using `sonnx` (`OfflineTts`) when available.
-     * Calls [onUnavailable] immediately if the AAR or model files are missing or synthesis fails,
-     * so `TtsManager` falls through to Custom HTTP or local Android `TextToSpeech`.
-     */
     fun speak(
         text: String,
         preferMalayalam: Boolean,
         onUnavailable: (reason: String) -> Unit,
         onDone: (() -> Unit)? = null
     ) {
-        val bundle = findBestModelBundle(preferMalayalam)
         if (!isRuntimeLibraryPresent()) {
-            Log.i(TAG, "sonnx unavailable: sherpa-onnx runtime AAR not linked.")
-            mainHandler.post { onUnavailable("sherpa-onnx runtime AAR not linked") }
+            val reason = if (!BuildConfig.ENABLE_SHERPA_ONNX) {
+                "not compiled (ENABLE_SHERPA_ONNX=false)"
+            } else {
+                "load failed: ${lastLoadError ?: "AAR missing"}"
+            }
+            mainHandler.post { onUnavailable(reason) }
             return
         }
+
+        val bundle = findBestModelBundle(preferMalayalam, strictLanguageMatch = preferMalayalam)
         if (bundle == null) {
-            Log.i(TAG, "sonnx unavailable: no .onnx + tokens.txt bundle in ${modelsDir.absolutePath}")
-            mainHandler.post { onUnavailable("No ONNX model found in filesDir/$MODELS_DIR_NAME") }
+            val reason = if (preferMalayalam) {
+                "no Malayalam sonnx model in filesDir/tts_models/"
+            } else {
+                "compiled, 0 models in filesDir/tts_models/"
+            }
+            mainHandler.post { onUnavailable(reason) }
             return
         }
 
@@ -144,40 +204,57 @@ class SherpaTtsEngine(context: Context) {
 
         activeJob = scope.launch {
             val synthesized = withContext(Dispatchers.IO) {
-                synthesizeReflective(bundle, text, myGen)
+                try {
+                    val audio = backend.synthesize(
+                        modelFile = bundle.modelFile,
+                        tokensFile = bundle.tokensFile,
+                        dataDir = bundle.dataDir,
+                        lexiconFile = bundle.lexiconFile,
+                        text = text,
+                        isCancelled = { cancelFlag.get() || myGen != generation.get() }
+                    )
+                    if (audio != null) {
+                        lastLoadError = null
+                    }
+                    audio
+                } catch (t: Throwable) {
+                    val shortErr = (t.message ?: t.javaClass.simpleName).take(60)
+                    lastLoadError = shortErr
+                    Log.w(TAG, "sonnx synthesis failed: $shortErr")
+                    null
+                }
             }
 
             if (myGen != generation.get() || cancelFlag.get()) {
                 return@launch
             }
-
             if (synthesized == null) {
-                onUnavailable("sonnx synthesis failed for ${bundle.modelFile.name}")
+                onUnavailable(lastLoadError ?: "synthesis failed")
                 return@launch
             }
 
             val played = withContext(Dispatchers.IO) {
                 playPcmFloat(synthesized.samples, synthesized.sampleRate, myGen)
             }
-
             if (myGen != generation.get() || cancelFlag.get()) {
                 return@launch
             }
-
             if (played) {
                 onDone?.invoke()
             } else {
-                onUnavailable("sonnx AudioTrack playback failed")
+                onUnavailable("AudioTrack playback failed")
             }
         }
     }
 
     /**
-     * Immediately cancels any running `sonnx` synthesis and stops/releases `AudioTrack`.
+     * Immediately cancels all `sonnx` work: generation token, coroutine job, backend synthesis
+     * thread handle, and active `AudioTrack`.
      */
     fun stopSpeaking() {
         cancelFlag.set(true)
         generation.incrementAndGet()
+        backend.cancelActiveSynthesis()
         stopActivePlaybackOnly()
     }
 
@@ -198,72 +275,38 @@ class SherpaTtsEngine(context: Context) {
         }
     }
 
-    private fun findBestModelBundle(preferMalayalam: Boolean): ModelBundle? {
+    private fun findBestModelBundle(preferMalayalam: Boolean, strictLanguageMatch: Boolean): ModelBundle? {
         val models = listInstalledModels()
         if (models.isEmpty()) return null
 
-        val sorted = models.sortedByDescending { file ->
-            val name = file.absolutePath.lowercase()
+        val usable = models.mapNotNull { onnx ->
+            val dir = onnx.parentFile ?: return@mapNotNull null
+            val tokens = File(dir, "tokens.txt").takeIf { it.isFile && it.length() > 0L }
+                ?: return@mapNotNull null
+            val dataDir = File(dir, "espeak-ng-data").takeIf { it.isDirectory }
+            val lexicon = File(dir, "lexicon.txt").takeIf { it.isFile }
+            ModelBundle(onnx, tokens, dataDir, lexicon)
+        }
+        if (usable.isEmpty()) return null
+
+        if (preferMalayalam && strictLanguageMatch) {
+            return usable.firstOrNull { isMalayalamModelPath(it.modelFile.absolutePath) }
+        }
+
+        return usable.maxByOrNull { bundle ->
+            val lower = bundle.modelFile.absolutePath.lowercase(Locale.US)
             var score = 0
-            if (preferMalayalam && (name.contains("ml") || name.contains("malayalam"))) score += 100
-            if (!preferMalayalam && (name.contains("en") || name.contains("english"))) score += 100
-            if (File(file.parentFile, "tokens.txt").isFile) score += 50
+            if (preferMalayalam && isMalayalamModelPath(lower)) score += 100
+            if (!preferMalayalam && !isMalayalamModelPath(lower)) score += 60
+            if (!preferMalayalam && (lower.contains("en") || lower.contains("english"))) score += 40
             score
         }
-
-        for (onnx in sorted) {
-            val dir = onnx.parentFile ?: continue
-            val tokens = File(dir, "tokens.txt")
-            if (tokens.isFile) {
-                val dataDir = File(dir, "espeak-ng-data").takeIf { it.isDirectory }
-                val lexicon = File(dir, "lexicon.txt").takeIf { it.isFile }
-                return ModelBundle(onnx, tokens, dataDir, lexicon)
-            }
-        }
-        return null
     }
 
-    /**
-     * Reflectively invokes `com.k2fsa.sherpa.onnx.OfflineTts` when the AAR is linked at build time.
-     * Returns `null` safely if API signatures differ or the runtime isn't present.
-     */
-    private fun synthesizeReflective(bundle: ModelBundle, text: String, myGen: Int): SynthesizedAudio? {
-        return runCatching {
-            val vitsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig")
-            val modelConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
-            val ttsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
-            val ttsCls = Class.forName(SHERPA_OFFLINE_TTS_CLASS)
-
-            val vitsConfig = vitsConfigCls.getDeclaredConstructor().newInstance()
-            setFieldIfPresent(vitsConfig, "model", bundle.modelFile.absolutePath)
-            setFieldIfPresent(vitsConfig, "tokens", bundle.tokensFile.absolutePath)
-            bundle.dataDir?.let { setFieldIfPresent(vitsConfig, "dataDir", it.absolutePath) }
-            bundle.lexiconFile?.let { setFieldIfPresent(vitsConfig, "lexicon", it.absolutePath) }
-
-            val modelConfig = modelConfigCls.getDeclaredConstructor().newInstance()
-            setFieldIfPresent(modelConfig, "vits", vitsConfig)
-            setFieldIfPresent(modelConfig, "numThreads", 2) // Tuned for 4GB RAM Redmi Pad SE 4G
-            setFieldIfPresent(modelConfig, "debug", false)
-            setFieldIfPresent(modelConfig, "provider", "cpu")
-
-            val ttsConfig = ttsConfigCls.getDeclaredConstructor().newInstance()
-            setFieldIfPresent(ttsConfig, "model", modelConfig)
-
-            val tts = ttsCls.getConstructor(ttsConfigCls).newInstance(ttsConfig)
-            try {
-                if (cancelFlag.get() || myGen != generation.get()) return null
-                val genMethod = ttsCls.getMethod("generate", String::class.java, Int::class.javaPrimitiveType, Float::class.javaPrimitiveType)
-                val audioObj = genMethod.invoke(tts, text, 0, 1.0f) ?: return null
-                val samples = readFieldOrGetter(audioObj, "samples", "getSamples") as? FloatArray ?: return null
-                val sampleRate = (readFieldOrGetter(audioObj, "sampleRate", "getSampleRate") as? Int) ?: 22050
-                if (samples.isEmpty()) return null
-                SynthesizedAudio(samples, sampleRate)
-            } finally {
-                runCatching { ttsCls.getMethod("release").invoke(tts) }
-            }
-        }.onFailure { err ->
-            Log.w(TAG, "sonnx reflective synthesis error: ${err.message}")
-        }.getOrNull()
+    private fun isMalayalamModelPath(path: String): Boolean {
+        val low = path.lowercase(Locale.US)
+        return low.contains("ml_in") || low.contains("ml-in") || low.contains("malayalam") ||
+            low.contains("/ml/") || low.contains("_ml_") || low.contains("-ml-")
     }
 
     private fun playPcmFloat(samples: FloatArray, sampleRate: Int, myGen: Int): Boolean {
@@ -309,7 +352,7 @@ class SherpaTtsEngine(context: Context) {
                 if (cancelFlag.get() || myGen != generation.get()) {
                     return false
                 }
-                Thread.sleep(40L)
+                Thread.sleep(35L)
             }
             true
         } catch (_: InterruptedException) {
@@ -322,6 +365,103 @@ class SherpaTtsEngine(context: Context) {
             runCatching {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
                 track.release()
+            }
+        }
+    }
+
+    fun release() {
+        stopSpeaking()
+        scope.cancel()
+    }
+
+    private data class ModelBundle(
+        val modelFile: File,
+        val tokensFile: File,
+        val dataDir: File?,
+        val lexiconFile: File?
+    )
+
+    companion object {
+        private const val TAG = "SherpaTtsEngine"
+        private const val MODELS_DIR_NAME = "tts_models"
+    }
+}
+
+/**
+ * Reflective backend used ONLY when `BuildConfig.ENABLE_SHERPA_ONNX == true` and
+ * `app/libs/sherpa-onnx*.aar` is packaged in the APK. Zero hard imports of Sherpa classes.
+ */
+private class ReflectiveSherpaTtsBackend(
+    private val ttsCls: Class<*>,
+    private val ttsConfigCls: Class<*>,
+    private val modelConfigCls: Class<*>,
+    private val vitsConfigCls: Class<*>
+) : SherpaTtsBackend {
+
+    override val isRuntimeLinked: Boolean = true
+
+    @Volatile
+    private var activeThread: Thread? = null
+
+    @Volatile
+    private var activeTtsInstance: Any? = null
+
+    override fun synthesize(
+        modelFile: File,
+        tokensFile: File,
+        dataDir: File?,
+        lexiconFile: File?,
+        text: String,
+        isCancelled: () -> Boolean
+    ): SherpaSynthesizedAudio? {
+        activeThread = Thread.currentThread()
+        val vitsConfig = vitsConfigCls.getDeclaredConstructor().newInstance()
+        setFieldIfPresent(vitsConfig, "model", modelFile.absolutePath)
+        setFieldIfPresent(vitsConfig, "tokens", tokensFile.absolutePath)
+        dataDir?.let { setFieldIfPresent(vitsConfig, "dataDir", it.absolutePath) }
+        lexiconFile?.let { setFieldIfPresent(vitsConfig, "lexicon", it.absolutePath) }
+
+        val modelConfig = modelConfigCls.getDeclaredConstructor().newInstance()
+        setFieldIfPresent(modelConfig, "vits", vitsConfig)
+        setFieldIfPresent(modelConfig, "numThreads", 2)
+        setFieldIfPresent(modelConfig, "debug", false)
+        setFieldIfPresent(modelConfig, "provider", "cpu")
+
+        val ttsConfig = ttsConfigCls.getDeclaredConstructor().newInstance()
+        setFieldIfPresent(ttsConfig, "model", modelConfig)
+
+        if (isCancelled()) return null
+        val tts = ttsCls.getConstructor(ttsConfigCls).newInstance(ttsConfig)
+        activeTtsInstance = tts
+        return try {
+            if (isCancelled()) return null
+            val genMethod = ttsCls.getMethod(
+                "generate",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType
+            )
+            val audioObj = genMethod.invoke(tts, text, 0, 1.0f) ?: return null
+            if (isCancelled()) return null
+            val samples = readFieldOrGetter(audioObj, "samples", "getSamples") as? FloatArray ?: return null
+            val sampleRate = (readFieldOrGetter(audioObj, "sampleRate", "getSampleRate") as? Int) ?: 22050
+            if (samples.isEmpty()) return null
+            SherpaSynthesizedAudio(samples, sampleRate)
+        } finally {
+            if (activeTtsInstance === tts) activeTtsInstance = null
+            if (activeThread === Thread.currentThread()) activeThread = null
+            runCatching { ttsCls.getMethod("release").invoke(tts) }
+        }
+    }
+
+    override fun cancelActiveSynthesis() {
+        runCatching { activeThread?.interrupt() }
+        val instance = activeTtsInstance
+        if (instance != null) {
+            runCatching {
+                instance.javaClass.methods.firstOrNull {
+                    it.name == "stop" || it.name == "cancel"
+                }?.invoke(instance)
             }
         }
     }
@@ -350,26 +490,17 @@ class SherpaTtsEngine(context: Context) {
         }
     }
 
-    fun release() {
-        stopSpeaking()
-        scope.cancel()
-    }
-
-    private data class ModelBundle(
-        val modelFile: File,
-        val tokensFile: File,
-        val dataDir: File?,
-        val lexiconFile: File?
-    )
-
-    private data class SynthesizedAudio(
-        val samples: FloatArray,
-        val sampleRate: Int
-    )
-
     companion object {
-        private const val TAG = "SherpaTtsEngine"
-        private const val MODELS_DIR_NAME = "tts_models"
-        private const val SHERPA_OFFLINE_TTS_CLASS = "com.k2fsa.sherpa.onnx.OfflineTts"
+        fun createOrNoOp(onError: (String) -> Unit): SherpaTtsBackend {
+            return runCatching {
+                val ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts")
+                val ttsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
+                val modelConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
+                val vitsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig")
+                ReflectiveSherpaTtsBackend(ttsCls, ttsConfigCls, modelConfigCls, vitsConfigCls)
+            }.onFailure { err ->
+                onError(err.message ?: "Sherpa classes missing")
+            }.getOrDefault(NoOpSherpaTtsBackend)
+        }
     }
 }

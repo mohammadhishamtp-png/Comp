@@ -10,6 +10,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.adhdcompanion.focus.data.ai.AiModelConfig
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
@@ -25,26 +26,36 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 sealed interface WhisperResult {
-    data class Transcript(val text: String) : WhisperResult
+    data class Transcript(
+        val text: String,
+        val whisperLangHint: String?,
+        val fallbackLocale: String,
+        val meanRms: Double,
+        val durationMs: Long
+    ) : WhisperResult
+
+    data class FilteredHallucination(val rawText: String) : WhisperResult
     data object NoSpeech : WhisperResult
     data object Cancelled : WhisperResult
     data class Error(val reason: String) : WhisperResult
 }
 
 /**
- * Zero-tick primary STT engine using Android [AudioRecord] (16kHz mono PCM)
- * + RMS voice-activity gate + 1200ms silence cutoff + Groq Whisper
- * (`whisper-large-v3-turbo`).
- * Supports Auto (English + Malayalam), Malayalam (`ml`), and English (`en`).
+ * Zero-tick primary STT engine using Android [AudioRecord] (16kHz mono 16-bit PCM)
+ * + 300ms circular pre-roll ring buffer (preserves first syllable, e.g. "open Chrome")
+ * + RMS voice-activity gate + 1200ms silence cutoff + Groq Whisper (`whisper-large-v3-turbo`).
  *
- * Eliminates Android's SpeechRecognizer start/stop chime completely.
- * Temp WAV files are stored in `cacheDir` and deleted immediately after upload.
- * Never mutes STREAM_MUSIC or logs API keys.
+ * Guarantees:
+ * - Never mutes STREAM_MUSIC, ringer mode, or DND.
+ * - Rejects known Whisper hallucination strings and very-low-RMS audio.
+ * - Deletes temporary WAV files immediately in `finally`.
+ * - Shares language mapping with SpeechRecognizer via [AiModelConfig.resolveSttLanguage].
  */
 class GroqWhisperTranscriber(
     context: Context,
@@ -54,14 +65,16 @@ class GroqWhisperTranscriber(
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val cancelled = AtomicBoolean(false)
 
+    @Volatile
+    var isStartingOrRecording: Boolean = false
+        private set
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    fun isAvailable(): Boolean {
-        return prefs.hasGroqApiKey() && hasMicPermission()
-    }
+    fun isAvailable(): Boolean = prefs.hasGroqApiKey() && hasMicPermission()
 
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -89,13 +102,17 @@ class GroqWhisperTranscriber(
             return@withContext WhisperResult.Error("Microphone permission missing.")
         }
 
+        val langSpec = AiModelConfig.resolveSttLanguage(prefs.sttLanguageMode)
         cancelled.set(false)
+        isStartingOrRecording = true
+
         val minBufBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBufBytes <= 0) {
+            isStartingOrRecording = false
             Log.e(TAG, "AudioRecord.getMinBufferSize returned $minBufBytes")
             return@withContext WhisperResult.Error("AudioRecord buffer unavailable.")
         }
@@ -103,7 +120,7 @@ class GroqWhisperTranscriber(
 
         audioManager?.let { am ->
             val musicVol = runCatching { am.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(-1)
-            Log.i(TAG, "Starting AudioRecord mode=${am.mode} musicActive=${am.isMusicActive} musicVol=$musicVol langMode=${prefs.sttLanguageMode}")
+            Log.i(TAG, "Starting AudioRecord mode=${am.mode} musicActive=${am.isMusicActive} musicVol=$musicVol whisperLang=${langSpec.whisperLanguageParam ?: "auto"} fallback=${langSpec.fallbackLocale}")
         }
 
         val recorder = try {
@@ -115,22 +132,28 @@ class GroqWhisperTranscriber(
                 bufferSize
             )
         } catch (t: Throwable) {
+            isStartingOrRecording = false
             Log.e(TAG, "AudioRecord init failed: ${t.message}")
             return@withContext WhisperResult.Error("AudioRecord init failed: ${t.message}")
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            isStartingOrRecording = false
             Log.e(TAG, "AudioRecord state not initialized: ${recorder.state}")
             runCatching { recorder.release() }
             return@withContext WhisperResult.Error("AudioRecord failed to initialize.")
         }
 
+        // 300ms pre-roll circular buffer preserves initial consonant/syllable before VAD trips
+        val preRoll = ShortRingBuffer(PRE_ROLL_SAMPLES)
         val pcmOut = ByteArrayOutputStream()
         val readBuf = ShortArray(CHUNK_SAMPLES)
         var speechDetected = false
         var speechStartTime = 0L
         var lastVoiceTime = 0L
         var peakRms = 0.0
+        var activeRmsSum = 0.0
+        var activeChunkCount = 0
         val sessionStartTime = System.currentTimeMillis()
 
         try {
@@ -154,15 +177,26 @@ class GroqWhisperTranscriber(
                         speechDetected = true
                         speechStartTime = now
                         lastVoiceTime = now
-                        Log.i(TAG, "VAD speech started rms=${rms.toInt()} (threshold=${SPEECH_RMS_THRESHOLD.toInt()})")
+                        activeRmsSum += rms
+                        activeChunkCount++
+                        Log.i(TAG, "VAD triggered rms=${rms.toInt()} preRollSamples=${preRoll.size()}")
                         onSpeechStarted()
+                        val preRollSnap = preRoll.drainToArray()
+                        writeShortsLittleEndian(pcmOut, preRollSnap, preRollSnap.size)
                         writeShortsLittleEndian(pcmOut, readBuf, readCount)
-                    } else if (now - sessionStartTime >= IDLE_WAIT_TIMEOUT_MS) {
-                        Log.d(TAG, "VAD idle timeout after ${IDLE_WAIT_TIMEOUT_MS}ms (peakRms=${peakRms.toInt()})")
-                        return@withContext WhisperResult.NoSpeech
+                    } else {
+                        preRoll.write(readBuf, readCount)
+                        if (now - sessionStartTime >= IDLE_WAIT_TIMEOUT_MS) {
+                            Log.d(TAG, "VAD idle timeout ${IDLE_WAIT_TIMEOUT_MS}ms (peakRms=${peakRms.toInt()})")
+                            return@withContext WhisperResult.NoSpeech
+                        }
                     }
                 } else {
                     writeShortsLittleEndian(pcmOut, readBuf, readCount)
+                    if (rms >= SPEECH_RMS_THRESHOLD * 0.75) {
+                        activeRmsSum += rms
+                        activeChunkCount++
+                    }
                     if (rms >= SPEECH_RMS_THRESHOLD) {
                         lastVoiceTime = now
                     }
@@ -178,6 +212,7 @@ class GroqWhisperTranscriber(
             Log.e(TAG, "Audio capture error: ${t.message}")
             return@withContext WhisperResult.Error("Audio capture error: ${t.message}")
         } finally {
+            isStartingOrRecording = false
             onListeningStateChanged(false)
             runCatching {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -188,20 +223,24 @@ class GroqWhisperTranscriber(
         }
 
         if (cancelled.get()) {
-            Log.d(TAG, "Whisper capture cancelled (barge-in or stop).")
+            Log.d(TAG, "Whisper capture cancelled.")
             return@withContext WhisperResult.Cancelled
         }
+
         val pcmBytes = pcmOut.toByteArray()
-        if (!speechDetected || pcmBytes.size < MIN_SPEECH_BYTES) {
-            Log.d(TAG, "No usable speech captured (detected=$speechDetected bytes=${pcmBytes.size} peakRms=${peakRms.toInt()})")
+        val meanRms = if (activeChunkCount > 0) activeRmsSum / activeChunkCount else 0.0
+        val durationMs = (pcmBytes.size.toLong() * 1000L) / (SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
+
+        if (!speechDetected || pcmBytes.size < MIN_SPEECH_BYTES || meanRms < MIN_MEAN_RMS_FLOOR) {
+            Log.d(TAG, "Dropped empty/low-RMS audio (detected=$speechDetected bytes=${pcmBytes.size} meanRms=${meanRms.toInt()} dur=${durationMs}ms)")
             return@withContext WhisperResult.NoSpeech
         }
 
         val tempWav = File(appContext.cacheDir, "kairos_whisper_${System.currentTimeMillis()}.wav")
         return@withContext try {
             writeWavFile(tempWav, pcmBytes, SAMPLE_RATE_HZ, CHANNELS, BITS_PER_SAMPLE)
-            Log.i(TAG, "Uploading WAV to Groq Whisper bytes=${tempWav.length()} langMode=${prefs.sttLanguageMode}")
-            uploadToGroqWhisper(groqKey, tempWav)
+            Log.i(TAG, "Uploading WAV bytes=${tempWav.length()} dur=${durationMs}ms meanRms=${meanRms.toInt()} lang=${langSpec.whisperLanguageParam ?: "auto"}")
+            uploadToGroqWhisper(groqKey, tempWav, langSpec.whisperLanguageParam, langSpec.fallbackLocale, meanRms, durationMs)
         } catch (e: IOException) {
             Log.w(TAG, "Whisper IO error: ${e.message}")
             WhisperResult.Error(e.message ?: "Whisper network error.")
@@ -215,37 +254,30 @@ class GroqWhisperTranscriber(
         }
     }
 
-    private fun uploadToGroqWhisper(groqKey: String, wavFile: File): WhisperResult {
+    private fun uploadToGroqWhisper(
+        groqKey: String,
+        wavFile: File,
+        whisperLangHint: String?,
+        fallbackLocale: String,
+        meanRms: Double,
+        durationMs: Long
+    ): WhisperResult {
         val wavMediaType = "audio/wav".toMediaType()
-        val languageParam = when (prefs.sttLanguageMode) {
-            SecurePrefsManager.STT_LANG_ML -> "ml"
-            SecurePrefsManager.STT_LANG_EN -> "en"
-            else -> null // Auto mode: omit language field so Whisper detects English + Malayalam
-        }
-
         val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart(
-                "file",
-                wavFile.name,
-                wavFile.asRequestBody(wavMediaType)
-            )
+            .addFormDataPart("file", wavFile.name, wavFile.asRequestBody(wavMediaType))
             .addFormDataPart("model", WHISPER_MODEL)
             .addFormDataPart("temperature", "0")
+            .addFormDataPart("prompt", COMMAND_VOCAB_BIAS_PROMPT)
 
-        if (!languageParam.isNullOrBlank()) {
-            builder.addFormDataPart("language", languageParam)
-        } else {
-            // Gentle bilingual prompt helps Whisper preserve Manglish/English + Malayalam script
-            builder.addFormDataPart("prompt", "English and Malayalam voice commands for Kairos.")
+        if (!whisperLangHint.isNullOrBlank()) {
+            builder.addFormDataPart("language", whisperLangHint)
         }
-
-        val multipartBody = builder.build()
 
         val request = Request.Builder()
             .url(GROQ_TRANSCRIPTIONS_URL)
             .addHeader("Authorization", "Bearer $groqKey")
-            .post(multipartBody)
+            .post(builder.build())
             .build()
 
         httpClient.newCall(request).execute().use { response ->
@@ -258,16 +290,37 @@ class GroqWhisperTranscriber(
             val text = runCatching {
                 JsonParser.parseString(rawBody).asJsonObject.get("text")?.asString?.trim().orEmpty()
             }.onFailure { err ->
-                Log.w(TAG, "Whisper JSON parse error: ${err.message} body=${rawBody.take(200)}")
+                Log.w(TAG, "Whisper JSON parse error: ${err.message}")
             }.getOrDefault("")
-            return if (text.isNotBlank()) {
-                Log.i(TAG, "Whisper raw STT transcript: \"$text\"")
-                WhisperResult.Transcript(text)
-            } else {
-                Log.w(TAG, "Whisper HTTP ${response.code} returned empty transcript (body=${rawBody.take(200)})")
-                WhisperResult.NoSpeech
+
+            if (text.isBlank()) {
+                Log.w(TAG, "Whisper HTTP ${response.code} returned empty transcript.")
+                return WhisperResult.NoSpeech
             }
+            if (isKnownHallucination(text)) {
+                Log.w(TAG, "Rejected Whisper hallucination: \"$text\"")
+                return WhisperResult.FilteredHallucination(text)
+            }
+            Log.i(TAG, "Whisper raw STT transcript: \"$text\" (lang=${whisperLangHint ?: "auto"})")
+            return WhisperResult.Transcript(
+                text = text,
+                whisperLangHint = whisperLangHint,
+                fallbackLocale = fallbackLocale,
+                meanRms = meanRms,
+                durationMs = durationMs
+            )
         }
+    }
+
+    private fun isKnownHallucination(raw: String): Boolean {
+        val norm = raw.lowercase(Locale.ROOT)
+            .replace(Regex("[.,!?;:'\"()\\[\\]{}_\\-…]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (norm.isEmpty()) return true
+        if (norm.length <= 1 && !norm[0].isLetterOrDigit()) return true
+        return HALLUCINATION_EXACT.contains(norm) ||
+            HALLUCINATION_SUBSTRINGS.any { norm.contains(it) }
     }
 
     private fun computeRms(samples: ShortArray, count: Int): Double {
@@ -321,19 +374,72 @@ class GroqWhisperTranscriber(
         }
     }
 
+    /** Fixed-capacity ring buffer keeping the last ~300ms of PCM audio before VAD triggers. */
+    private class ShortRingBuffer(private val capacity: Int) {
+        private val data = ShortArray(capacity)
+        private var writeIdx = 0
+        private var count = 0
+
+        fun write(src: ShortArray, len: Int) {
+            for (i in 0 until len) {
+                data[writeIdx] = src[i]
+                writeIdx = (writeIdx + 1) % capacity
+                if (count < capacity) count++
+            }
+        }
+
+        fun size(): Int = count
+
+        fun drainToArray(): ShortArray {
+            val out = ShortArray(count)
+            val start = (writeIdx - count + capacity) % capacity
+            for (i in 0 until count) {
+                out[i] = data[(start + i) % capacity]
+            }
+            writeIdx = 0
+            count = 0
+            return out
+        }
+    }
+
     companion object {
         private const val TAG = "GroqWhisperSTT"
         private const val GROQ_TRANSCRIPTIONS_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-        const val WHISPER_MODEL = "whisper-large-v3-turbo"
+        const val WHISPER_MODEL = AiModelConfig.WHISPER_STT_MODEL
 
         private const val SAMPLE_RATE_HZ = 16_000
         private const val CHANNELS = 1
         private const val BITS_PER_SAMPLE = 16
+        private const val BYTES_PER_SAMPLE = 2
         private const val CHUNK_SAMPLES = 1_600 // 100ms chunks
-        private const val SPEECH_RMS_THRESHOLD = 650.0
+        private const val PRE_ROLL_MS = 300
+        private const val PRE_ROLL_SAMPLES = SAMPLE_RATE_HZ * PRE_ROLL_MS / 1000 // 4800 samples
+        private const val SPEECH_RMS_THRESHOLD = 620.0
+        private const val MIN_MEAN_RMS_FLOOR = 420.0
         private const val SILENCE_CUTOFF_MS = 1_200L
         private const val IDLE_WAIT_TIMEOUT_MS = 12_000L
         private const val MAX_UTTERANCE_MS = 15_000L
-        private const val MIN_SPEECH_BYTES = SAMPLE_RATE_HZ * 2 / 4 // >= 250ms audio
+        private const val MIN_SPEECH_BYTES = SAMPLE_RATE_HZ * BYTES_PER_SAMPLE / 4 // >= 250ms
+
+        private const val COMMAND_VOCAB_BIAS_PROMPT =
+            "Open Chrome, WhatsApp, YouTube, Camera, Settings, Termux, Messages, Gmail, Maps. " +
+                "Stop, lock device, silent mode on, silent mode off, call, send message, voice note. " +
+                "തുറക്കൂ, നിർത്തൂ, അയയ്ക്കുക, ലോക്ക്, Chrome thurakku, open cheyyu, nirthu."
+
+        private val HALLUCINATION_EXACT = setOf(
+            "thank you", "thanks", "thank you for watching", "thanks for watching",
+            "you", "bye", "bye bye", "okay", "ok", "hmm", "uh", "um", "oh",
+            "subtitles", "music", "applause", "silence"
+        )
+
+        private val HALLUCINATION_SUBSTRINGS = listOf(
+            "thank you for watching",
+            "thanks for watching",
+            "subscribe to my channel",
+            "amara.org",
+            "subtitles by",
+            "captioned by",
+            "please subscribe"
+        )
     }
 }

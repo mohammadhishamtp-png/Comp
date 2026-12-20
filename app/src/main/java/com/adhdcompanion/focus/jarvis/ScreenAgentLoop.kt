@@ -3,6 +3,7 @@ package com.adhdcompanion.focus.jarvis
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.adhdcompanion.focus.data.ai.AiModelConfig
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -301,7 +302,7 @@ Rules:
     companion object {
         const val MAX_STEPS = 15
         private const val STEP_DELAY_MS = 700L
-        private const val GEMINI_VISION_MODEL = "gemini-3.5-flash-lite"
-        private const val GEMINI_COMPLEX_MODEL = "gemini-helium"
+        private const val GEMINI_VISION_MODEL = AiModelConfig.GEMINI_VISION_FAST_MODEL
+        private const val GEMINI_COMPLEX_MODEL = AiModelConfig.GEMINI_PLANNING_MODEL
     }
 }

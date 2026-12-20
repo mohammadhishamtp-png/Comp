@@ -239,6 +239,16 @@ fun DoubtSolverScreen(container: AppContainer) {
                     )
                 }
 
+                if (container.prefs.debugReadoutEnabled && !agentState.debugLine.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = agentState.debugLine.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("jarvis_debug_readout")
+                    )
+                }
+
                 if (!state.jarvisAccessibilityEnabled || state.jarvisNeedsAccessibility || agentState.needsAccessibility) {
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(

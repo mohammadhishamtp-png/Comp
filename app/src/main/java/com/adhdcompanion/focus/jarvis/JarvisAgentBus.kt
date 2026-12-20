@@ -23,6 +23,11 @@ data class JarvisAgentState(
     val statusText: String = "Ready.",
     val lastActionWireName: String? = null,
     val lastReply: String? = null,
+    val lastSttRaw: String? = null,
+    val lastSttLangLabel: String? = null,
+    val lastTtsFinal: String? = null,
+    val debugLine: String? = null,
+    val turnId: Long = 0L,
     val needsAccessibility: Boolean = false
 )
 

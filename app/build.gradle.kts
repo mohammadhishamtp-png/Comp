@@ -21,7 +21,7 @@ android {
 
         val sherpaAarFiles = fileTree("libs") { include("sherpa-onnx*.aar") }.files
         val enableSherpaProp = (project.findProperty("enableSherpaOnnx") as? String)?.equals("true", ignoreCase = true) == true
-        val enableSherpaOnnx = enableSherpaProp && sherpaAarFiles.isNotEmpty()
+        val enableSherpaOnnx = sherpaAarFiles.isNotEmpty() || enableSherpaProp
         buildConfigField("boolean", "ENABLE_SHERPA_ONNX", enableSherpaOnnx.toString())
     }
 

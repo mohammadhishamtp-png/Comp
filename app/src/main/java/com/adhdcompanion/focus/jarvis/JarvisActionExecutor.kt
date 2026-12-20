@@ -1,9 +1,11 @@
 package com.adhdcompanion.focus.jarvis
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
@@ -66,6 +68,7 @@ class JarvisActionExecutor(
         return when (command.action) {
             JarvisActionType.OPEN_APP -> handleOpenApp(command.params, command.reply)
             JarvisActionType.LOCK_DEVICE -> handleLockDevice(command.reply)
+            JarvisActionType.SET_SILENT_MODE -> handleSetSilentMode(command.params, command.reply)
             JarvisActionType.PAY_UPI -> handlePayUpi(command.params, command.reply)
             JarvisActionType.RUN_TERMUX -> handleRunTermux(command.params, command.reply)
             JarvisActionType.OPEN_URL -> handleOpenUrl(command.params, command.reply)
@@ -81,6 +84,39 @@ class JarvisActionExecutor(
                 spokenReply = command.reply.ifBlank { "Done." },
                 action = JarvisActionType.SPEAK_ONLY
             )
+        }
+    }
+
+    /**
+     * ONLY place in the entire app allowed to call `setRingerMode` / `setInterruptionFilter`.
+     * Triggered strictly by an explicit user command ("silent mode on/off"), never touches STREAM_MUSIC.
+     */
+    private fun handleSetSilentMode(params: JarvisActionParams, reply: String): JarvisExecutionResult {
+        val enable = params.silentEnabled ?: true
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (am == null || nm == null) {
+            return JarvisExecutionResult(false, "Audio controls unavailable.", JarvisActionType.SET_SILENT_MODE)
+        }
+        if (!nm.isNotificationPolicyAccessGranted) {
+            return JarvisExecutionResult(
+                success = false,
+                spokenReply = "Grant Do Not Disturb access in Settings to change silent mode.",
+                action = JarvisActionType.SET_SILENT_MODE
+            )
+        }
+        return runCatching {
+            if (enable) {
+                am.setRingerMode(AudioManager.RINGER_MODE_SILENT)
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+            } else {
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                am.setRingerMode(AudioManager.RINGER_MODE_NORMAL)
+            }
+            val msg = reply.ifBlank { if (enable) "Silent mode on." else "Silent mode off." }
+            JarvisExecutionResult(true, msg, JarvisActionType.SET_SILENT_MODE)
+        }.getOrElse {
+            JarvisExecutionResult(false, "Couldn't change silent mode.", JarvisActionType.SET_SILENT_MODE)
         }
     }
 
@@ -293,6 +329,9 @@ class JarvisActionExecutor(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
+        if (JarvisAgentBus.isStopRequested()) {
+            return JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_VOICE_NOTE)
+        }
         val launched = runCatching {
             appContext.startActivity(shareIntent)
             true
@@ -388,6 +427,9 @@ class JarvisActionExecutor(
             }
         }
 
+        if (JarvisAgentBus.isStopRequested()) {
+            return JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_WHATSAPP)
+        }
         val launched = runCatching {
             appContext.startActivity(entryIntent)
             true
@@ -451,6 +493,9 @@ class JarvisActionExecutor(
             appContext, Manifest.permission.SEND_SMS
         ) == PackageManager.PERMISSION_GRANTED
 
+        if (JarvisAgentBus.isStopRequested()) {
+            return JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_SMS)
+        }
         if (hasSmsPerm && phone.length >= 6) {
             val sent = runCatching {
                 val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -467,6 +512,9 @@ class JarvisActionExecutor(
             }
         }
 
+        if (JarvisAgentBus.isStopRequested()) {
+            return JarvisExecutionResult(false, "Stopped.", JarvisActionType.SEND_SMS)
+        }
         // Entry step only — inject/paste Malayalam or English text and click Send automatically
         val entryIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
             putExtra("sms_body", msg)
