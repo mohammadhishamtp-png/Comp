@@ -16,9 +16,12 @@ import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.JarvisAgentBus
 import com.adhdcompanion.focus.jarvis.JarvisForegroundService
 import java.util.Locale
+import com.adhdcompanion.focus.memory.ConversationBuffer
+import com.adhdcompanion.focus.memory.MemoryFastPath
 import com.adhdcompanion.focus.model.BlockCategory
 import com.adhdcompanion.focus.model.DoubtSolution
 import com.adhdcompanion.focus.model.EnergyLevel
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +62,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<DoubtSolverUiState> = _uiState.asStateFlow()
 
     private var activeGenerationJob: Job? = null
+    private val turnCounter = AtomicLong(1000L)
 
     fun refreshLocalModelInfo() {
         _uiState.value = _uiState.value.copy(
@@ -156,8 +160,29 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                 errorMessage = null
             )
 
-            val history = JarvisAgentBus.getFormattedHistory()
-            when (val routeResult = container.actionRouter.route(spokenText, historySummary = history)) {
+            val turnId = turnCounter.incrementAndGet()
+
+            when (val memResult = container.memoryFastPath.tryHandle(spokenText)) {
+                is MemoryFastPath.MemoryFastPathResult.Handled -> {
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCommandRouting = false,
+                        statusMessage = null,
+                        jarvisLastAction = null,
+                        jarvisLastReply = memResult.spokenReply,
+                        isSpeaking = true
+                    )
+                    container.speechManager.speakSmart(memResult.spokenReply, forceLocal = true) {
+                        _uiState.value = _uiState.value.copy(isSpeaking = false)
+                    }
+                    return@launch
+                }
+                MemoryFastPath.MemoryFastPathResult.NotMatched -> Unit
+            }
+
+            val history = container.conversationBuffer.formatForPrompt()
+                .ifBlank { JarvisAgentBus.getFormattedHistory() }
+            val memoryBlock = container.memoryRetriever.retrieveBlock(spokenText).block
+            when (val routeResult = container.actionRouter.route(spokenText, historySummary = history, memoryBlock = memoryBlock)) {
                 is ActionRouteResult.Action -> {
                     val faceCheck = if (
                         container.prefs.autoExecuteMode &&
@@ -177,6 +202,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         }
                     )
                     JarvisAgentBus.recordTurn(spokenText, execResult.spokenReply)
+                    container.conversationBuffer.recordTurn(turnId, spokenText, execResult.spokenReply)
                     _uiState.value = _uiState.value.copy(
                         isVoiceCommandRouting = false,
                         statusMessage = null,
@@ -193,6 +219,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
 
                 is ActionRouteResult.PlainText -> {
                     JarvisAgentBus.recordTurn(spokenText, routeResult.text)
+                    container.conversationBuffer.recordTurn(turnId, spokenText, routeResult.text)
                     _uiState.value = _uiState.value.copy(
                         isVoiceCommandRouting = false,
                         statusMessage = null,
@@ -315,11 +342,23 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                 statusMessage = "Routing request..."
             )
 
+            val turnId = turnCounter.incrementAndGet()
+            val conversationContext = container.conversationBuffer.formatForPrompt(
+                maxChars = if (container.hybridDoubtEngine.isOnline()) {
+                    ConversationBuffer.DEFAULT_MAX_CHARS
+                } else {
+                    ConversationBuffer.OFFLINE_MAX_CHARS
+                }
+            )
+            val memoryBlock = container.memoryRetriever.retrieveBlock(promptText).block
+
             container.hybridDoubtEngine.solveDoubtStream(
                 doubt = promptText,
                 subject = state.subjectText.trim().ifBlank { null },
                 energyLevel = state.energyLevel,
-                imageUri = state.attachedImageUri
+                imageUri = state.attachedImageUri,
+                conversationContext = conversationContext,
+                memoryBlock = memoryBlock
             ).collect { event ->
                 when (event) {
                     is HybridDoubtEvent.Status -> {
@@ -338,6 +377,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                     }
 
                     is HybridDoubtEvent.Completed -> {
+                        container.conversationBuffer.recordTurn(turnId, promptText, event.fullText)
                         _uiState.value = _uiState.value.copy(
                             isLoading = false,
                             activeBackend = event.backend,

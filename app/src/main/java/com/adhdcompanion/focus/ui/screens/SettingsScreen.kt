@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -128,7 +129,8 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenFocusLock: () -> Unit,
     onOpenStudyPlanWizard: () -> Unit = {},
-    onOpenFaceEnroll: () -> Unit = {}
+    onOpenFaceEnroll: () -> Unit = {},
+    onOpenMemory: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -822,6 +824,49 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
             AmoledCard(
                 containerColor = AmoledSurface,
+                borderColor = FocusEmerald.copy(alpha = 0.35f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenMemory)
+                    .testTag("settings_memory_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Memory,
+                        contentDescription = null,
+                        tint = FocusEmerald
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Kairos Memory",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = OnAmoled
+                        )
+                        Text(
+                            if (prefs.memoryEnabled) {
+                                "Encrypted on-device memory · Tap to view, edit, export or clear"
+                            } else {
+                                "Paused · Tap to manage saved facts"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = OnAmoledMuted
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            AmoledCard(
+                containerColor = AmoledSurface,
                 borderColor = AmoledOutlineSubtle,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1384,7 +1429,8 @@ fun SettingsScreen(
                             speechifyVoiceId = it
                             prefs.speechifyVoiceId = it.trim().ifBlank { null }
                         },
-                        label = { Text("Speechify Voice ID (optional)") },
+                        label = { Text("Speechify Voice ID (required)") },
+                        placeholder = { Text("Required for Speechify API calls") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()

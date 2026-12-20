@@ -10,15 +10,19 @@ import java.io.File
  */
 interface SherpaTtsBackend {
     val isRuntimeLinked: Boolean
+
     fun synthesize(
         modelFile: File,
         tokensFile: File,
         dataDir: File?,
-        lexiconFile: File?,
+        isMmsModel: Boolean,
         text: String,
+        keepOnlyOneLoaded: Boolean,
         isCancelled: () -> Boolean
     ): SherpaSynthesizedAudio?
+
     fun cancelActiveSynthesis()
+    fun releaseAll()
 }
 
 data class SherpaSynthesizedAudio(
@@ -33,10 +37,13 @@ object NoOpSherpaTtsBackend : SherpaTtsBackend {
         modelFile: File,
         tokensFile: File,
         dataDir: File?,
-        lexiconFile: File?,
+        isMmsModel: Boolean,
         text: String,
+        keepOnlyOneLoaded: Boolean,
         isCancelled: () -> Boolean
     ): SherpaSynthesizedAudio? = null
 
     override fun cancelActiveSynthesis() = Unit
+
+    override fun releaseAll() = Unit
 }

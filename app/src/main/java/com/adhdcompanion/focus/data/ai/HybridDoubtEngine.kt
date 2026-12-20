@@ -97,16 +97,33 @@ class HybridDoubtEngine(
         doubt: String,
         subject: String?,
         energyLevel: EnergyLevel?,
-        imageUri: Uri?
+        imageUri: Uri?,
+        conversationContext: String = "",
+        memoryBlock: String = ""
     ): Flow<HybridDoubtEvent> = channelFlow {
-        val userPrompt = buildUserPrompt(doubt, subject, energyLevel)
+        val userPrompt = buildUserPrompt(
+            doubt = doubt,
+            subject = subject,
+            energyLevel = energyLevel,
+            conversationContext = conversationContext,
+            memoryBlock = memoryBlock,
+            offlineCompact = false
+        )
+        val offlinePrompt = buildUserPrompt(
+            doubt = doubt,
+            subject = subject,
+            energyLevel = energyLevel,
+            conversationContext = conversationContext,
+            memoryBlock = memoryBlock,
+            offlineCompact = true
+        )
 
         // c) Offline: route directly to Local LiteRT-LM
         if (!isOnline()) {
             if (localEngine.hasModel()) {
                 send(HybridDoubtEvent.Status(DoubtBackend.OFFLINE_LITERT, "Offline — running on-device LiteRT-LM..."))
                 val note = if (imageUri != null) "Offline LiteRT analyzed your question text only." else null
-                runLocalFallback(userPrompt, note) { event -> send(event) }
+                runLocalFallback(offlinePrompt, note) { event -> send(event) }
             } else {
                 send(
                     HybridDoubtEvent.Error(
@@ -152,7 +169,7 @@ class HybridDoubtEngine(
                             )
                         )
                         runLocalFallback(
-                            userPrompt,
+                            offlinePrompt,
                             note = "Gemini image request failed ($codeNote); analyzed question text offline."
                         ) { event -> send(event) }
                     } else {
@@ -173,7 +190,7 @@ class HybridDoubtEngine(
                         )
                     )
                     runLocalFallback(
-                        userPrompt,
+                        offlinePrompt,
                         note = "Add a Gemini API key in Settings for image analysis. Analyzed text offline."
                     ) { event -> send(event) }
                 } else {
@@ -264,7 +281,7 @@ class HybridDoubtEngine(
                 .ifBlank { "No cloud API keys configured" }
             send(HybridDoubtEvent.Status(DoubtBackend.OFFLINE_LITERT, "$fallbackReason — running Offline LiteRT..."))
             runLocalFallback(
-                userPrompt = userPrompt,
+                userPrompt = offlinePrompt,
                 note = "Fallback used ($fallbackReason)"
             ) { event -> send(event) }
             return@channelFlow
@@ -531,8 +548,22 @@ class HybridDoubtEngine(
     private fun buildUserPrompt(
         doubt: String,
         subject: String?,
-        energyLevel: EnergyLevel?
+        energyLevel: EnergyLevel?,
+        conversationContext: String,
+        memoryBlock: String,
+        offlineCompact: Boolean
     ): String = buildString {
+        val maxContextChars = if (offlineCompact) 700 else 2400
+        if (memoryBlock.isNotBlank()) {
+            val trimmedMem = if (offlineCompact) memoryBlock.trim().take(420) else memoryBlock.trim()
+            append(trimmedMem)
+            append("\n\n")
+        }
+        if (conversationContext.isNotBlank()) {
+            append("Recent context:\n")
+            append(conversationContext.trim().take(maxContextChars))
+            append("\n\n")
+        }
         if (!subject.isNullOrBlank()) append("Subject: ${subject.trim()}\n")
         if (energyLevel != null) append("Energy: $energyLevel\n")
         append("Doubt:\n${doubt.trim()}")

@@ -232,12 +232,18 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getString(KEY_JARVIS_FACE_EMBEDDING, null)?.trim()?.ifBlank { null }
         set(value) = prefs.edit().putString(KEY_JARVIS_FACE_EMBEDDING, value?.trim()?.ifBlank { null }).apply()
 
+    /** Enables persistent encrypted Kairos memory recall and commands (default ON). */
+    var memoryEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
+
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
     fun hasGroqApiKey(): Boolean = !groqApiKey.isNullOrBlank()
 
-    /** Strictly isolated to Speechify toggle + dedicated Speechify API key (never shares Custom HTTP key). */
-    fun hasSpeechifyConfig(): Boolean = speechifyEnabled && !speechifyApiKey.isNullOrBlank()
+    /** Strictly isolated to Speechify toggle + dedicated Speechify API key + required Voice ID (never shares Custom HTTP key). */
+    fun hasSpeechifyConfig(): Boolean =
+        speechifyEnabled && !speechifyApiKey.isNullOrBlank() && !speechifyVoiceId.isNullOrBlank()
 
     fun effectiveSpeechifyApiKey(): String? = if (speechifyEnabled) speechifyApiKey else null
 
@@ -291,6 +297,7 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_FALLBACK_PIN_HASH = "jarvis_fallback_pin_hash"
         private const val KEY_PIN_FAILED_ATTEMPTS = "jarvis_pin_failed_attempts"
         private const val KEY_PIN_LOCKOUT_UNTIL = "jarvis_pin_lockout_until_ms"
+        private const val KEY_MEMORY_ENABLED = "kairos_memory_enabled"
 
         const val VOICE_GEMINI_WITH_FALLBACK = "gemini_with_fallback"
         const val VOICE_ANDROID_ONLY = "android_only"

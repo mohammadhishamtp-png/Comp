@@ -29,6 +29,10 @@ import com.adhdcompanion.focus.data.repository.BrainDumpRepository
 import com.adhdcompanion.focus.data.repository.FirestoreStudyGroupRepository
 import com.adhdcompanion.focus.data.repository.StudyGroupRepository
 import com.adhdcompanion.focus.data.repository.StudyRepository
+import com.adhdcompanion.focus.memory.ConversationBuffer
+import com.adhdcompanion.focus.memory.MemoryFastPath
+import com.adhdcompanion.focus.memory.MemoryRepository
+import com.adhdcompanion.focus.memory.MemoryRetriever
 import com.adhdcompanion.focus.speech.SpeechRecognitionManager
 import com.adhdcompanion.focus.tts.AudioFocusCoordinator
 import com.adhdcompanion.focus.tts.CueManager
@@ -169,6 +173,29 @@ class AppContainer(context: Context) {
 
     val callAgentManager: CallAgentManager by lazy {
         CallAgentManager(appContext, prefs, securityGateManager, speechManager)
+    }
+
+    val conversationBuffer: ConversationBuffer by lazy {
+        ConversationBuffer()
+    }
+
+    val memoryRepository: MemoryRepository by lazy {
+        MemoryRepository(database.memoryDao())
+    }
+
+    val memoryRetriever: MemoryRetriever by lazy {
+        MemoryRetriever(
+            repository = memoryRepository,
+            isMemoryEnabled = { prefs.memoryEnabled }
+        )
+    }
+
+    val memoryFastPath: MemoryFastPath by lazy {
+        MemoryFastPath(
+            repository = memoryRepository,
+            conversationBuffer = conversationBuffer,
+            isMemoryEnabled = { prefs.memoryEnabled }
+        )
     }
 
     val jarvisActionExecutor: JarvisActionExecutor by lazy {

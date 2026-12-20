@@ -20,8 +20,12 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         val sherpaAarFiles = fileTree("libs") { include("sherpa-onnx*.aar") }.files
-        val enableSherpaProp = (project.findProperty("enableSherpaOnnx") as? String)?.equals("true", ignoreCase = true) == true
-        val enableSherpaOnnx = sherpaAarFiles.isNotEmpty() || enableSherpaProp
+        val enableSherpaProp = project.findProperty("ENABLE_SHERPA_ONNX") as? String
+        val enableSherpaOnnx = when {
+            !enableSherpaProp.isNullOrBlank() -> enableSherpaProp.equals("true", ignoreCase = true)
+            else -> sherpaAarFiles.isNotEmpty()
+        }
+        println("Sherpa-ONNX: ${if (enableSherpaOnnx) "ENABLED" else "DISABLED"}")
         buildConfigField("boolean", "ENABLE_SHERPA_ONNX", enableSherpaOnnx.toString())
     }
 
@@ -111,11 +115,8 @@ dependencies {
     implementation("com.google.guava:guava:32.1.3-android")
 
     // Optional offline Sherpa-ONNX (sonnx) AAR dropped into app/libs/ by CI when present.
-    // When absent, SherpaTtsEngine uses its reflective stub/no-op fallback and ENABLE_SHERPA_ONNX=false.
-    val sherpaAars = fileTree("libs") { include("sherpa-onnx*.aar") }
-    if (sherpaAars.files.isNotEmpty()) {
-        implementation(sherpaAars)
-    }
+    // When absent, SherpaTtsEngine uses its NoOpSherpaTtsBackend fallback and ENABLE_SHERPA_ONNX=false.
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
     // Encrypted local storage for API keys
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

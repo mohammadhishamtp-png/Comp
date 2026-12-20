@@ -93,6 +93,7 @@ import com.adhdcompanion.focus.ui.screens.DoubtSolverScreen
 import com.adhdcompanion.focus.ui.screens.FaceEnrollScreen
 import com.adhdcompanion.focus.ui.screens.FocusLockScreen
 import com.adhdcompanion.focus.ui.screens.GroupsScreen
+import com.adhdcompanion.focus.ui.screens.MemoryScreen
 import com.adhdcompanion.focus.ui.screens.NowBriefingScreen
 import com.adhdcompanion.focus.ui.screens.PasswordExitDialog
 import com.adhdcompanion.focus.ui.screens.PlannerScreen
@@ -132,6 +133,7 @@ sealed class FocusDestination(val route: String) {
     data object Dashboard : FocusDestination("dashboard")
     data object StudyPlanWizard : FocusDestination("study_plan_wizard")
     data object FaceEnroll : FocusDestination("face_enroll")
+    data object Memory : FocusDestination("memory")
 }
 
 data class BlockedRedirectPrompt(
@@ -565,7 +567,19 @@ private fun AuthenticatedAppShell(
                                 navController.navigate(FocusDestination.FaceEnroll.route) {
                                     launchSingleTop = true
                                 }
+                            },
+                            onOpenMemory = {
+                                navController.navigate(FocusDestination.Memory.route) {
+                                    launchSingleTop = true
+                                }
                             }
+                        )
+                    }
+
+                    composable(FocusDestination.Memory.route) {
+                        MemoryScreen(
+                            container = container,
+                            onBack = { navController.popBackStack() }
                         )
                     }
 

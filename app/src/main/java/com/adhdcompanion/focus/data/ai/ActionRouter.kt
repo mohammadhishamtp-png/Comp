@@ -96,7 +96,8 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
 
     suspend fun route(
         userMessage: String,
-        historySummary: String = ""
+        historySummary: String = "",
+        memoryBlock: String = ""
     ): ActionRouteResult = withContext(Dispatchers.IO) {
         val groqKey = prefs.groqApiKey?.trim().orEmpty()
         if (groqKey.isEmpty()) {
@@ -106,10 +107,18 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
         val models = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
         var lastError = "Groq request failed."
 
-        val userPayload = if (historySummary.isNotBlank()) {
-            "Recent conversation context (use to resolve pronouns like 'that', 'it', 'the second one'):\n$historySummary\n\nLatest request:\n$userMessage"
-        } else {
-            userMessage
+        val userPayload = buildString {
+            if (memoryBlock.isNotBlank()) {
+                append(memoryBlock.trim())
+                append("\n\n")
+            }
+            if (historySummary.isNotBlank()) {
+                append("Recent conversation context (use to resolve pronouns like 'that', 'it', 'the second one'):\n")
+                append(historySummary.trim())
+                append("\n\n")
+            }
+            append("Latest request:\n")
+            append(userMessage)
         }
 
         for (model in models) {

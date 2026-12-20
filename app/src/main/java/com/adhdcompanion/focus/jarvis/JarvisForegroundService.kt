@@ -27,6 +27,7 @@ import com.adhdcompanion.focus.MainActivity
 import com.adhdcompanion.focus.R
 import com.adhdcompanion.focus.data.ai.ActionRouteResult
 import com.adhdcompanion.focus.data.ai.AiModelConfig
+import com.adhdcompanion.focus.memory.MemoryFastPath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -352,6 +353,31 @@ class JarvisForegroundService : Service() {
                 )
             }
 
+            // 0. Deterministic EN / Malayalam / Manglish memory fast-path BEFORE actions & LLM
+            when (val memResult = container.memoryFastPath.tryHandle(utterance)) {
+                is MemoryFastPath.MemoryFastPathResult.Handled -> {
+                    if (turnId != activeTurnId.get()) return@launch
+                    val safeDebugReply = if (memResult.tag == "memory:list") "listed" else memResult.tag
+                    JarvisAgentBus.updateState {
+                        it.copy(
+                            isRouting = false,
+                            lastActionWireName = memResult.tag,
+                            lastReply = memResult.spokenReply,
+                            debugLine = buildDebugLine(utterance, langLabel, memResult.tag, safeDebugReply),
+                            statusText = if (memResult.tag == "memory:list") "Memory recalled." else memResult.spokenReply
+                        )
+                    }
+                    speakThenRearm(
+                        text = memResult.spokenReply,
+                        turnId = turnId,
+                        forceLocal = true,
+                        redactDebugText = (memResult.tag == "memory:list")
+                    )
+                    return@launch
+                }
+                MemoryFastPath.MemoryFastPathResult.NotMatched -> Unit
+            }
+
             // 1. Deterministic EN / Malayalam / Manglish fast-path BEFORE any LLM call
             val fastCommand = container.intentFastPath.match(utterance)
             if (fastCommand != null) {
@@ -382,6 +408,7 @@ class JarvisForegroundService : Service() {
                 if (turnId != activeTurnId.get()) return@launch
                 val actionLabel = "fast:${result.action.wireName}"
                 JarvisAgentBus.recordTurn(utterance, result.spokenReply)
+                container.conversationBuffer.recordTurn(turnId, utterance, result.spokenReply)
                 JarvisAgentBus.updateState {
                     it.copy(
                         isRouting = false,
@@ -396,9 +423,15 @@ class JarvisForegroundService : Service() {
                 return@launch
             }
 
-            // 2. LLM routing via Groq ActionRouter
-            val history = JarvisAgentBus.getFormattedHistory()
-            val route = container.actionRouter.route(utterance, historySummary = history)
+            // 2. LLM routing via Groq ActionRouter (with rolling buffer + passive memory block)
+            val history = container.conversationBuffer.formatForPrompt()
+                .ifBlank { JarvisAgentBus.getFormattedHistory() }
+            val memoryBlock = container.memoryRetriever.retrieveBlock(utterance).block
+            val route = container.actionRouter.route(
+                userMessage = utterance,
+                historySummary = history,
+                memoryBlock = memoryBlock
+            )
             if (turnId != activeTurnId.get()) return@launch
 
             when (route) {
@@ -413,6 +446,7 @@ class JarvisForegroundService : Service() {
                     )
                     if (turnId != activeTurnId.get()) return@launch
                     JarvisAgentBus.recordTurn(utterance, result.spokenReply)
+                    container.conversationBuffer.recordTurn(turnId, utterance, result.spokenReply)
                     JarvisAgentBus.updateState {
                         it.copy(
                             isRouting = false,
@@ -428,6 +462,7 @@ class JarvisForegroundService : Service() {
 
                 is ActionRouteResult.PlainText -> {
                     JarvisAgentBus.recordTurn(utterance, route.text)
+                    container.conversationBuffer.recordTurn(turnId, utterance, route.text)
                     JarvisAgentBus.updateState {
                         it.copy(
                             isRouting = false,
@@ -462,18 +497,24 @@ class JarvisForegroundService : Service() {
         return "$rawShort [$langLabel] | $action | $ttsShort"
     }
 
-    private fun speakThenRearm(text: String, turnId: Long, forceLocal: Boolean = false) {
+    private fun speakThenRearm(
+        text: String,
+        turnId: Long,
+        forceLocal: Boolean = false,
+        redactDebugText: Boolean = false
+    ) {
         if (turnId != activeTurnId.get()) return
         val container = (application as App).container
+        val debugTts = if (redactDebugText) "listed" else text
         JarvisAgentBus.updateState {
             it.copy(
                 isSpeaking = true,
-                lastTtsFinal = text,
+                lastTtsFinal = debugTts,
                 debugLine = buildDebugLine(
                     sttRaw = it.lastSttRaw.orEmpty(),
                     langLabel = it.lastSttLangLabel.orEmpty(),
                     action = it.lastActionWireName.orEmpty(),
-                    ttsFinal = text
+                    ttsFinal = debugTts
                 )
             )
         }

@@ -25,15 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Unified speech output facade coordinating [TtsManager] (`sonnx` / Custom HTTP / Speechify),
- * Gemini TTS, and scored local Android `TextToSpeech` (preferring non-espeak `en-IN` / `ml-IN`).
+ * Unified speech output facade coordinating [TtsManager] (bilingual `sonnx` / Custom HTTP /
+ * Speechify), Gemini TTS, and scored local Android `TextToSpeech` (`en-IN` / `ml-IN`).
  *
  * Guarantees:
- * - Single [AudioFocusCoordinator] owns transient playback focus with `turnId` isolation.
- * - Drops stale callbacks from older turns so listening never re-arms early.
- * - Marks [CueManager.markTtsPlaybackEnded] only after playback genuinely completes.
- * - [stopSpeaking] cancels ALL engines (`sonnx` threads + `AudioTrack`, `MediaPlayer`,
- *   in-flight HTTP fetches, and Android `TextToSpeech`).
+ * - Bilingual script splitting (`U+0D00–U+0D7F` -> `ml-IN`, everything else -> `en-IN`).
+ * - Single [AudioFocusCoordinator] owner with `turnId` isolation.
+ * - Marks [CueManager.markTtsPlaybackEnded] only when playback genuinely completes.
+ * - [stopSpeaking] cancels mid-sentence across ALL segments and engines.
  */
 class SpeechManager(
     private val context: Context,
@@ -45,7 +44,7 @@ class SpeechManager(
 ) {
     private var androidTts: TextToSpeech? = null
     private var androidTtsReady = false
-    private var pendingText: String? = null
+    private var pendingSegments: List<BilingualTextSplitter.ScriptSegment>? = null
     private var pendingOnDone: (() -> Unit)? = null
     private var pendingTurnId: Long = -1L
     private var pendingUtteranceId: String? = null
@@ -101,17 +100,17 @@ class SpeechManager(
                         }
                     }
                 })
-                val queuedText = pendingText
+                val queued = pendingSegments
                 val queuedDone = pendingOnDone
                 val queuedTurn = pendingTurnId
-                pendingText = null
+                pendingSegments = null
                 pendingOnDone = null
                 pendingTurnId = -1L
-                if (!queuedText.isNullOrBlank() && queuedTurn == latestRequestTurn.get()) {
-                    speakWithAndroidTts(queuedText, queuedTurn, queuedDone)
+                if (!queued.isNullOrEmpty() && queuedTurn == latestRequestTurn.get()) {
+                    speakAndroidSegmentsSequentially(queued, 0, queuedTurn, queuedDone, releaseFocusOnEnd = true)
                 }
             } else {
-                pendingText = null
+                pendingSegments = null
                 val cb = pendingOnDone
                 pendingOnDone = null
                 pendingTurnId = -1L
@@ -129,11 +128,10 @@ class SpeechManager(
         pendingOnDone = null
         pendingUtteranceId = null
         pendingTurnId = -1L
-        audioFocusCoordinator.abandonFocusForTurn(finishedTurn)
         if (finishedTurn == latestRequestTurn.get()) {
-            speakingFlag.set(false)
-            cueManager.markTtsPlaybackEnded()
             mainHandler.post { cb?.invoke() }
+        } else {
+            audioFocusCoordinator.abandonFocusForTurn(finishedTurn)
         }
     }
 
@@ -154,8 +152,11 @@ class SpeechManager(
                 turnId = turnId,
                 onFallbackLocal = { fallbackText ->
                     if (turnId == latestRequestTurn.get()) {
-                        speakWithAndroidTts(fallbackText, turnId, onDone)
+                        speakBilingualAndroid(fallbackText, turnId, onDone)
                     }
+                },
+                onFallbackSegment = { seg, segDone ->
+                    speakSingleAndroidSegment(seg, turnId, segDone)
                 },
                 onDone = {
                     if (turnId == latestRequestTurn.get()) {
@@ -172,7 +173,7 @@ class SpeechManager(
             prefs.hasApiKey()
 
         if (!wantsGemini) {
-            speakWithAndroidTts(cleaned, turnId, onDone)
+            speakBilingualAndroid(cleaned, turnId, onDone)
             return
         }
 
@@ -182,17 +183,14 @@ class SpeechManager(
             if (audio?.data != null) {
                 val played = playBase64Audio(audio.data, audio.mimeType ?: "audio/mpeg", turnId, onDone)
                 if (!played && turnId == latestRequestTurn.get()) {
-                    speakWithAndroidTts(cleaned, turnId, onDone)
+                    speakBilingualAndroid(cleaned, turnId, onDone)
                 }
             } else {
-                speakWithAndroidTts(cleaned, turnId, onDone)
+                speakBilingualAndroid(cleaned, turnId, onDone)
             }
         }
     }
 
-    /**
-     * Smart bilingual speech entry point for Kairos voice replies with `turnId` isolation.
-     */
     fun speakSmart(
         text: String,
         forceLocal: Boolean = false,
@@ -208,7 +206,7 @@ class SpeechManager(
         speakingFlag.set(true)
 
         if (forceLocal || !ttsManager.shouldUseCloudTts(cleaned, forceLocal = false)) {
-            speakWithAndroidTts(cleaned, turnId, onDone)
+            speakBilingualAndroid(cleaned, turnId, onDone)
             return
         }
         ttsManager.speakCloudOrFallback(
@@ -217,8 +215,11 @@ class SpeechManager(
             turnId = turnId,
             onFallbackLocal = { fallbackText ->
                 if (turnId == latestRequestTurn.get()) {
-                    speakWithAndroidTts(fallbackText, turnId, onDone)
+                    speakBilingualAndroid(fallbackText, turnId, onDone)
                 }
+            },
+            onFallbackSegment = { seg, segDone ->
+                speakSingleAndroidSegment(seg, turnId, segDone)
             },
             onDone = {
                 if (turnId == latestRequestTurn.get()) {
@@ -239,12 +240,9 @@ class SpeechManager(
         val turnId = turnSeq.incrementAndGet()
         latestRequestTurn.set(turnId)
         speakingFlag.set(true)
-        speakWithAndroidTts(cleaned, turnId, onDone)
+        speakBilingualAndroid(cleaned, turnId, onDone)
     }
 
-    /**
-     * Tests local Android TTS strictly for the Settings `"Test voice"` button.
-     */
     fun testAndroidVoice(sampleText: String, onResult: (Boolean, String) -> Unit) {
         val tts = androidTts
         if (tts == null || !androidTtsReady) {
@@ -254,11 +252,14 @@ class SpeechManager(
         val turnId = turnSeq.incrementAndGet()
         latestRequestTurn.set(turnId)
         speakingFlag.set(true)
-        val voiceName = applyBestVoiceForText(tts, sampleText) ?: "default"
+        val voiceName = applyBestVoiceForSegment(tts, isMalayalam = false) ?: "default"
         val utteranceId = "kairos_test_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
         pendingTurnId = turnId
         pendingOnDone = {
+            audioFocusCoordinator.abandonFocusForTurn(turnId)
+            speakingFlag.set(false)
+            cueManager.markTtsPlaybackEnded()
             onResult(true, "PASS ($voiceName)")
         }
         audioFocusCoordinator.requestPlaybackFocus(turnId) { stopSpeaking() }
@@ -280,7 +281,7 @@ class SpeechManager(
             mainHandler.post { onResult(false) }
             return
         }
-        applyBestVoiceForText(tts, cleaned)
+        applyBestVoiceForSegment(tts, BilingualTextSplitter.containsMalayalam(cleaned))
         outFile.parentFile?.mkdirs()
         val utteranceId = "kairos_synth_${System.currentTimeMillis()}"
         fileSynthCallbacks[utteranceId] = onResult
@@ -291,9 +292,37 @@ class SpeechManager(
         }
     }
 
-    private fun speakWithAndroidTts(text: String, turnId: Long, onDone: (() -> Unit)?) {
-        val cleaned = sanitizeForSpeech(text)
-        if (cleaned.isBlank()) {
+    /**
+     * Speaks a single script segment via Android TTS (`ml-IN` or `en-IN`) without disturbing
+     * AudioFocus owned by the parent `sonnx` bilingual utterance.
+     */
+    private fun speakSingleAndroidSegment(
+        segment: BilingualTextSplitter.ScriptSegment,
+        turnId: Long,
+        onSegmentDone: () -> Unit
+    ) {
+        val tts = androidTts
+        if (tts == null || !androidTtsReady || turnId != latestRequestTurn.get()) {
+            onSegmentDone()
+            return
+        }
+        applyBestVoiceForSegment(tts, segment.isMalayalam)
+        val utteranceId = "kairos_seg_${turnId}_${System.currentTimeMillis()}"
+        pendingUtteranceId = utteranceId
+        pendingTurnId = turnId
+        pendingOnDone = onSegmentDone
+        val result = tts.speak(segment.text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (result == TextToSpeech.ERROR) {
+            pendingUtteranceId = null
+            pendingOnDone = null
+            pendingTurnId = -1L
+            onSegmentDone()
+        }
+    }
+
+    private fun speakBilingualAndroid(text: String, turnId: Long, onDone: (() -> Unit)?) {
+        val segments = BilingualTextSplitter.split(text)
+        if (segments.isEmpty()) {
             speakingFlag.set(false)
             onDone?.invoke()
             return
@@ -305,55 +334,75 @@ class SpeechManager(
             return
         }
         if (!androidTtsReady) {
-            pendingText = cleaned
+            pendingSegments = segments
             pendingOnDone = onDone
             pendingTurnId = turnId
             return
         }
-        applyBestVoiceForText(tts, cleaned)
         audioFocusCoordinator.requestPlaybackFocus(turnId) {
             if (turnId == latestRequestTurn.get()) {
                 stopSpeaking()
             }
         }
-        val utteranceId = "kairos_tts_${turnId}_${System.currentTimeMillis()}"
+        speakAndroidSegmentsSequentially(segments, 0, turnId, onDone, releaseFocusOnEnd = true)
+    }
+
+    private fun speakAndroidSegmentsSequentially(
+        segments: List<BilingualTextSplitter.ScriptSegment>,
+        index: Int,
+        turnId: Long,
+        onDone: (() -> Unit)?,
+        releaseFocusOnEnd: Boolean
+    ) {
+        if (turnId != latestRequestTurn.get()) return
+        if (index >= segments.size) {
+            if (releaseFocusOnEnd) audioFocusCoordinator.abandonFocusForTurn(turnId)
+            speakingFlag.set(false)
+            cueManager.markTtsPlaybackEnded()
+            onDone?.invoke()
+            return
+        }
+        val tts = androidTts
+        if (tts == null || !androidTtsReady) {
+            if (releaseFocusOnEnd) audioFocusCoordinator.abandonFocusForTurn(turnId)
+            speakingFlag.set(false)
+            onDone?.invoke()
+            return
+        }
+
+        val seg = segments[index]
+        applyBestVoiceForSegment(tts, seg.isMalayalam)
+        val utteranceId = "kairos_tts_${turnId}_${index}_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
-        pendingOnDone = onDone
         pendingTurnId = turnId
-        val result = tts.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        pendingOnDone = {
+            speakAndroidSegmentsSequentially(segments, index + 1, turnId, onDone, releaseFocusOnEnd)
+        }
+        val result = tts.speak(seg.text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.ERROR) {
-            audioFocusCoordinator.abandonFocusForTurn(turnId)
             pendingUtteranceId = null
             pendingOnDone = null
             pendingTurnId = -1L
-            if (turnId == latestRequestTurn.get()) {
-                speakingFlag.set(false)
-                onDone?.invoke()
-            }
+            // Continue to next segment instead of dropping the rest of the reply
+            speakAndroidSegmentsSequentially(segments, index + 1, turnId, onDone, releaseFocusOnEnd)
         }
     }
 
-    private fun applyBestVoiceForText(tts: TextToSpeech, text: String): String? {
-        val hasMalayalam = MALAYALAM_REGEX.containsMatchIn(text)
-        val preferredLocale = when {
-            hasMalayalam -> Locale("ml", "IN")
-            prefs.sttLanguageMode == SecurePrefsManager.STT_LANG_ML &&
-                text.none { it.isLetter() && it.code < 128 } -> Locale("ml", "IN")
-            else -> Locale("en", "IN")
-        }
+    private fun applyBestVoiceForSegment(tts: TextToSpeech, isMalayalam: Boolean): String? {
+        val preferredLocale = if (isMalayalam) Locale("ml", "IN") else Locale("en", "IN")
         return runCatching {
             val bestVoice = selectBestVoice(tts, preferredLocale)
             if (bestVoice != null) {
                 tts.voice = bestVoice
-                tts.setSpeechRate(if (hasMalayalam) 0.94f else 0.98f)
+                tts.setSpeechRate(if (isMalayalam) 0.94f else 0.98f)
                 tts.setPitch(1.0f)
                 bestVoice.name
             } else {
                 val res = tts.setLanguage(preferredLocale)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts.language = if (hasMalayalam) Locale("ml") else Locale.getDefault()
+                    tts.language = if (isMalayalam) Locale("ml") else Locale.getDefault()
                 }
-                tts.setSpeechRate(if (hasMalayalam) 0.94f else 0.98f)
+                tts.setSpeechRate(if (isMalayalam) 0.94f else 0.98f)
                 tts.setPitch(1.0f)
                 preferredLocale.toLanguageTag()
             }
@@ -385,14 +434,12 @@ class SpeechManager(
                 targetLang == "en" && (vCountry == "us" || vCountry == "gb") -> 250
                 else -> 120
             }
-
             score += when {
                 voice.quality >= Voice.QUALITY_VERY_HIGH -> 350
                 voice.quality >= Voice.QUALITY_HIGH -> 250
                 voice.quality >= Voice.QUALITY_NORMAL -> 120
                 else -> 0
             }
-
             if (!voice.isNetworkConnectionRequired) score += 60
             if (vName.contains("neural") || vName.contains("wavenet") || vName.contains("network") || vName.contains("x-")) {
                 score += 80
@@ -413,7 +460,6 @@ class SpeechManager(
         return try {
             val decoded = Base64.decode(base64Data, Base64.DEFAULT)
             val lowerMime = mimeType.lowercase(Locale.US)
-
             val isRawPcm = lowerMime.contains("l16") || lowerMime.contains("pcm")
             val bytes: ByteArray
             val extension: String
@@ -507,13 +553,12 @@ class SpeechManager(
     }
 
     /**
-     * Unified barge-in / STOP AGENT stop: cancels ALL engines (`sonnx` threads + `AudioTrack`,
-     * HTTP fetches, `MediaPlayer`, and Android `TextToSpeech`) and abandons AudioFocus.
+     * Unified stop cancelling mid-sentence across ALL engines and bilingual segments.
      */
     fun stopSpeaking() {
         latestRequestTurn.incrementAndGet()
         speakingFlag.set(false)
-        pendingText = null
+        pendingSegments = null
         pendingOnDone = null
         pendingTurnId = -1L
         pendingUtteranceId = null
@@ -524,9 +569,7 @@ class SpeechManager(
         audioFocusCoordinator.abandonAll()
     }
 
-    fun stop() {
-        stopSpeaking()
-    }
+    fun stop() = stopSpeaking()
 
     fun release() {
         stopSpeaking()
@@ -536,8 +579,6 @@ class SpeechManager(
     }
 
     companion object {
-        private val MALAYALAM_REGEX = Regex("[\\u0D00-\\u0D7F]")
-
         fun sanitizeForSpeech(raw: String): String = TtsManager.sanitizeForSpeech(raw)
 
         fun openTtsSettings(context: Context) {

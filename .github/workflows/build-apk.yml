@@ -136,86 +136,228 @@ jobs:
           fi
           ls -lh app/src/main/assets/mobilefacenet.tflite
 
-      - name: Check / Prepare Sherpa-ONNX (sonnx) AAR
+      - name: Download Sherpa-ONNX (sonnx) AAR & TTS Models
         env:
-          SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL || secrets.SHERPA_ONNX_AAR_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p app/libs
-          if [ -n "${SHERPA_ONNX_AAR_URL:-}" ] && ! ls app/libs/sherpa-onnx*.aar >/dev/null 2>&1; then
-            echo "Downloading Sherpa-ONNX AAR from configured SHERPA_ONNX_AAR_URL..."
-            curl -L -f -o app/libs/sherpa-onnx.aar "${SHERPA_ONNX_AAR_URL}"
-            if [ ! -s app/libs/sherpa-onnx.aar ]; then
-              rm -f app/libs/sherpa-onnx.aar
-              echo "::error::Downloaded app/libs/sherpa-onnx.aar is empty. Check SHERPA_ONNX_AAR_URL."
+          mkdir -p app/libs app/src/main/assets/tts_models
+
+          # (a) Auto-discover & download Sherpa-ONNX Android AAR if missing (no secrets/vars required)
+          if ! find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c | grep -q .; then
+            echo "No sherpa-onnx*.aar in app/libs — auto-discovering from k2-fsa/sherpa-onnx releases..."
+            AAR_INFO=$(python3 - <<'PY'
+          import json, os, re, sys, urllib.request
+
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "kairos-ci-builder"
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def find_aar(release):
+              for asset in release.get("assets", []):
+                  name = asset.get("name", "")
+                  if re.match(r"^sherpa-onnx-.*\.aar$", name, re.IGNORECASE):
+                      return name, asset.get("browser_download_url", "")
+              return None
+
+          candidates = []
+          try:
+              latest = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest")
+              candidates.append(latest)
+          except Exception as exc:
+              print(f"Warning: /releases/latest lookup failed: {exc}", file=sys.stderr)
+
+          try:
+              recent = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=10")
+              if isinstance(recent, list):
+                  candidates.extend(recent)
+          except Exception as exc:
+              print(f"Warning: /releases?per_page=10 lookup failed: {exc}", file=sys.stderr)
+
+          for rel in candidates:
+              found = find_aar(rel)
+              if found and found[1]:
+                  print(f"{found[0]}\t{found[1]}")
+                  sys.exit(0)
+
+          print("::error::No sherpa-onnx-*.aar asset found in k2-fsa/sherpa-onnx latest/recent releases.", file=sys.stderr)
+          sys.exit(1)
+          PY
+            )
+            AAR_NAME=$(printf '%s' "${AAR_INFO}" | cut -f1)
+            AAR_URL=$(printf '%s' "${AAR_INFO}" | cut -f2)
+            echo "Downloading Sherpa-ONNX AAR: ${AAR_NAME}"
+            curl -fL --retry 3 -o "app/libs/${AAR_NAME}" "${AAR_URL}"
+            if [ ! -s "app/libs/${AAR_NAME}" ]; then
+              rm -f "app/libs/${AAR_NAME}"
+              echo "::error::Downloaded app/libs/${AAR_NAME} is empty."
               exit 1
             fi
-          fi
-          FOUND_AAR=$(find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c 2>/dev/null | head -n 1 || true)
-          if [ -n "${FOUND_AAR}" ]; then
-            echo "Found Sherpa-ONNX AAR (${FOUND_AAR}) — enabling sonnx build flag."
-            ls -lh "${FOUND_AAR}"
-            echo "ENABLE_SHERPA_ONNX_FLAG=true" >> "$GITHUB_ENV"
-          else
-            echo "No Sherpa-ONNX AAR in app/libs/ — building cleanly with ENABLE_SHERPA_ONNX=false."
-            echo "ENABLE_SHERPA_ONNX_FLAG=false" >> "$GITHUB_ENV"
           fi
 
-      - name: Download Sherpa-ONNX (sonnx) TTS Model
-        env:
-          SHERPA_ONNX_MODEL_URL: ${{ vars.SHERPA_ONNX_MODEL_URL || secrets.SHERPA_ONNX_MODEL_URL }}
-          SHERPA_ONNX_TOKENS_URL: ${{ vars.SHERPA_ONNX_TOKENS_URL || secrets.SHERPA_ONNX_TOKENS_URL }}
-        run: |
-          set -euo pipefail
-          mkdir -p app/src/main/assets/tts_models
-          if [ -z "${SHERPA_ONNX_MODEL_URL:-}" ]; then
-            echo "SHERPA_ONNX_MODEL_URL is not configured; skipping sonnx TTS model bundling."
-            exit 0
-          fi
-          TMP_MODEL="/tmp/sonnx_model_download"
-          rm -f "${TMP_MODEL}"
-          echo "Downloading sonnx model from configured SHERPA_ONNX_MODEL_URL..."
-          curl -L -f -o "${TMP_MODEL}" "${SHERPA_ONNX_MODEL_URL}"
-          if [ ! -s "${TMP_MODEL}" ]; then
-            echo "::error::Downloaded sonnx model file is empty. Check SHERPA_ONNX_MODEL_URL."
+          FOUND_AAR=$(find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c | head -n 1 || true)
+          if [ -z "${FOUND_AAR}" ]; then
+            echo "::error::Sherpa-ONNX AAR step did not produce a valid file in app/libs/."
             exit 1
           fi
-          case "${SHERPA_ONNX_MODEL_URL}" in
-            *.tar.bz2|*.tbz2)
-              tar -xjf "${TMP_MODEL}" -C app/src/main/assets/tts_models
-              ;;
-            *.tar.gz|*.tgz)
-              tar -xzf "${TMP_MODEL}" -C app/src/main/assets/tts_models
-              ;;
-            *.zip)
-              unzip -o "${TMP_MODEL}" -d app/src/main/assets/tts_models
-              ;;
-            *)
-              MODEL_NAME=$(basename "${SHERPA_ONNX_MODEL_URL%%\?*}")
-              cp "${TMP_MODEL}" "app/src/main/assets/tts_models/${MODEL_NAME}"
-              ;;
-          esac
-          rm -f "${TMP_MODEL}"
-          if [ -n "${SHERPA_ONNX_TOKENS_URL:-}" ]; then
-            echo "Downloading tokens.txt from configured SHERPA_ONNX_TOKENS_URL..."
-            curl -L -f -o app/src/main/assets/tts_models/tokens.txt "${SHERPA_ONNX_TOKENS_URL}"
-            if [ ! -s app/src/main/assets/tts_models/tokens.txt ]; then
-              echo "::error::Downloaded tokens.txt is empty. Check SHERPA_ONNX_TOKENS_URL."
+          echo "ENABLE_SHERPA_ONNX_FLAG=true" >> "$GITHUB_ENV"
+
+          # (b) English model (Piper LibriTTS-R medium, hardcoded official tts-models asset)
+          EN_MODEL_DIR="app/src/main/assets/tts_models/vits-piper-en_US-libritts_r-medium"
+          EN_ARCHIVE="/tmp/vits-piper-en_US-libritts_r-medium.tar.bz2"
+          if [ ! -s "${EN_MODEL_DIR}/en_US-libritts_r-medium.onnx" ] || [ ! -s "${EN_MODEL_DIR}/tokens.txt" ]; then
+            echo "Downloading English Sherpa-ONNX model (vits-piper-en_US-libritts_r-medium)..."
+            rm -rf "${EN_MODEL_DIR}" "${EN_ARCHIVE}"
+            mkdir -p "${EN_MODEL_DIR}"
+            curl -fL --retry 3 -o "${EN_ARCHIVE}" \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts_r-medium.tar.bz2"
+            if [ ! -s "${EN_ARCHIVE}" ]; then
+              echo "::error::Downloaded English TTS archive is empty."
               exit 1
             fi
+            TMP_EN_EXTRACT="/tmp/en_tts_extract"
+            rm -rf "${TMP_EN_EXTRACT}"
+            mkdir -p "${TMP_EN_EXTRACT}"
+            tar -xjf "${EN_ARCHIVE}" -C "${TMP_EN_EXTRACT}"
+            if [ -d "${TMP_EN_EXTRACT}/vits-piper-en_US-libritts_r-medium" ]; then
+              cp -a "${TMP_EN_EXTRACT}/vits-piper-en_US-libritts_r-medium/." "${EN_MODEL_DIR}/"
+            else
+              cp -a "${TMP_EN_EXTRACT}/." "${EN_MODEL_DIR}/"
+            fi
+            rm -rf "${TMP_EN_EXTRACT}" "${EN_ARCHIVE}"
           fi
-          FOUND_ONNX=$(find app/src/main/assets/tts_models -name '*.onnx' -size +0c 2>/dev/null | head -n 1 || true)
-          if [ -z "${FOUND_ONNX}" ]; then
-            echo "::error::No non-empty .onnx model found in app/src/main/assets/tts_models after download."
+
+          if [ ! -d "${EN_MODEL_DIR}/espeak-ng-data" ] || [ -z "$(ls -A "${EN_MODEL_DIR}/espeak-ng-data" 2>/dev/null || true)" ]; then
+            echo "espeak-ng-data/ missing — downloading espeak-ng-data.tar.bz2..."
+            ESPEAK_ARCHIVE="/tmp/espeak-ng-data.tar.bz2"
+            TMP_ESPEAK="/tmp/espeak_extract"
+            rm -rf "${ESPEAK_ARCHIVE}" "${TMP_ESPEAK}"
+            mkdir -p "${TMP_ESPEAK}"
+            curl -fL --retry 3 -o "${ESPEAK_ARCHIVE}" \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2"
+            if [ ! -s "${ESPEAK_ARCHIVE}" ]; then
+              echo "::error::Downloaded espeak-ng-data.tar.bz2 is empty."
+              exit 1
+            fi
+            tar -xjf "${ESPEAK_ARCHIVE}" -C "${TMP_ESPEAK}"
+            if [ -d "${TMP_ESPEAK}/espeak-ng-data" ]; then
+              rm -rf "${EN_MODEL_DIR}/espeak-ng-data"
+              cp -a "${TMP_ESPEAK}/espeak-ng-data" "${EN_MODEL_DIR}/espeak-ng-data"
+            else
+              mkdir -p "${EN_MODEL_DIR}/espeak-ng-data"
+              cp -a "${TMP_ESPEAK}/." "${EN_MODEL_DIR}/espeak-ng-data/"
+            fi
+            rm -rf "${TMP_ESPEAK}" "${ESPEAK_ARCHIVE}"
+          fi
+
+          for req in "${EN_MODEL_DIR}/en_US-libritts_r-medium.onnx" "${EN_MODEL_DIR}/tokens.txt"; do
+            if [ ! -s "${req}" ]; then
+              echo "::error::Missing or empty required English TTS file: ${req}"
+              exit 1
+            fi
+          done
+          if [ ! -d "${EN_MODEL_DIR}/espeak-ng-data" ] || [ -z "$(ls -A "${EN_MODEL_DIR}/espeak-ng-data" 2>/dev/null || true)" ]; then
+            echo "::error::Missing or empty ${EN_MODEL_DIR}/espeak-ng-data/"
             exit 1
           fi
-          echo "Bundled sonnx assets:"
-          find app/src/main/assets/tts_models -maxdepth 3 -ls
+
+          # (c) Malayalam model (auto-discover via paginated tts-models release assets; no hardcoded URL)
+          ML_INFO=$(python3 - <<'PY'
+          import json, os, re, sys, urllib.request
+
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "kairos-ci-builder"
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          try:
+              rel = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models")
+              rel_id = rel.get("id")
+              if not rel_id:
+                  sys.exit(0)
+              pattern = re.compile(r"^vits-mms-mal.*\.tar\.bz2$", re.IGNORECASE)
+              page = 1
+              while True:
+                  assets = fetch_json(
+                      f"https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/{rel_id}/assets?per_page=100&page={page}"
+                  )
+                  if not assets:
+                      break
+                  for asset in assets:
+                      name = asset.get("name", "")
+                      if pattern.match(name):
+                          url = asset.get("browser_download_url", "")
+                          if url:
+                              print(f"{name}\t{url}")
+                              sys.exit(0)
+                  if len(assets) < 100:
+                      break
+                  page += 1
+          except Exception as exc:
+              print(f"Warning: Malayalam tts-models discovery failed: {exc}", file=sys.stderr)
+          PY
+          )
+
+          if [ -n "${ML_INFO}" ]; then
+            ML_ARCHIVE_NAME=$(printf '%s' "${ML_INFO}" | cut -f1)
+            ML_URL=$(printf '%s' "${ML_INFO}" | cut -f2)
+            ML_DIR_NAME="${ML_ARCHIVE_NAME%.tar.bz2}"
+            ML_MODEL_DIR="app/src/main/assets/tts_models/${ML_DIR_NAME}"
+            ML_ARCHIVE="/tmp/${ML_ARCHIVE_NAME}"
+            echo "Found Malayalam Sherpa-ONNX model: ${ML_ARCHIVE_NAME}"
+            rm -rf "${ML_MODEL_DIR}" "${ML_ARCHIVE}"
+            mkdir -p "${ML_MODEL_DIR}"
+            curl -fL --retry 3 -o "${ML_ARCHIVE}" "${ML_URL}"
+            if [ ! -s "${ML_ARCHIVE}" ]; then
+              echo "::error::Downloaded Malayalam TTS archive is empty."
+              exit 1
+            fi
+            TMP_ML_EXTRACT="/tmp/ml_tts_extract"
+            rm -rf "${TMP_ML_EXTRACT}"
+            mkdir -p "${TMP_ML_EXTRACT}"
+            tar -xjf "${ML_ARCHIVE}" -C "${TMP_ML_EXTRACT}"
+            if [ -d "${TMP_ML_EXTRACT}/${ML_DIR_NAME}" ]; then
+              cp -a "${TMP_ML_EXTRACT}/${ML_DIR_NAME}/." "${ML_MODEL_DIR}/"
+            else
+              cp -a "${TMP_ML_EXTRACT}/." "${ML_MODEL_DIR}/"
+            fi
+            rm -rf "${TMP_ML_EXTRACT}" "${ML_ARCHIVE}"
+            if ! find "${ML_MODEL_DIR}" -maxdepth 2 -name '*.onnx' -size +0c | grep -q . || [ ! -s "${ML_MODEL_DIR}/tokens.txt" ]; then
+              echo "::error::Extracted Malayalam model ${ML_MODEL_DIR} is missing non-empty .onnx or tokens.txt."
+              exit 1
+            fi
+          else
+            echo "WARNING: no Malayalam sherpa model published; Malayalam will use Android TTS ml-IN"
+          fi
+
+          # (d) Print contents & sizes of app/libs and app/src/main/assets/tts_models
+          echo "=== app/libs contents ==="
+          ls -lh app/libs
+          echo "=== app/src/main/assets/tts_models contents ==="
+          du -sh app/src/main/assets/tts_models/* || true
+          find app/src/main/assets/tts_models -maxdepth 2 -ls
 
       - name: Build debug APK
         run: |
           ANDROID_USER_HOME="$HOME/.android" gradle assembleDebug --stacktrace --no-build-cache \
-            -PenableSherpaOnnx="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
+            -PENABLE_SHERPA_ONNX="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
             -Pandroid.injected.signing.store.file="$HOME/.android/debug.keystore" \
             -Pandroid.injected.signing.store.password=android \
             -Pandroid.injected.signing.key.alias=androiddebugkey \
@@ -276,7 +418,7 @@ jobs:
           fi
 
           ANDROID_USER_HOME="$HOME/.android" gradle bundleRelease --stacktrace --no-build-cache \
-            -PenableSherpaOnnx="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
+            -PENABLE_SHERPA_ONNX="${ENABLE_SHERPA_ONNX_FLAG:-false}" \
             -Pandroid.injected.signing.store.file="${KEYSTORE_FILE}" \
             -Pandroid.injected.signing.store.password="${STORE_PASS}" \
             -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
