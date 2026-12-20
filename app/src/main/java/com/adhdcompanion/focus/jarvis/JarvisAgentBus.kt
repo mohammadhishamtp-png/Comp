@@ -20,7 +20,7 @@ data class JarvisAgentState(
     val isScreenAgentRunning: Boolean = false,
     val screenAgentStep: Int = 0,
     val screenAgentMaxSteps: Int = 15,
-    val statusText: String = "Ready for you, Hisham.",
+    val statusText: String = "Ready.",
     val lastActionWireName: String? = null,
     val lastReply: String? = null,
     val needsAccessibility: Boolean = false
@@ -65,7 +65,7 @@ object JarvisAgentBus {
             if (recentTurns.isEmpty()) return ""
             return buildString {
                 recentTurns.forEachIndexed { idx, turn ->
-                    append("Turn ${idx + 1} - Hisham: ${turn.userText}\n")
+                    append("Turn ${idx + 1} - User: ${turn.userText}\n")
                     append("Turn ${idx + 1} - Kairos: ${turn.assistantText}\n")
                 }
             }.trim()
@@ -90,7 +90,7 @@ object JarvisAgentBus {
                 isScreenAgentRunning = false,
                 screenAgentStep = 0,
                 isRouting = false,
-                statusText = "Stopped, Hisham."
+                statusText = "Stopped."
             )
         }
     }

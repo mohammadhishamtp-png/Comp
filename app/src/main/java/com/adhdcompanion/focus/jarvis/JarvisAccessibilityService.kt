@@ -150,6 +150,20 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Alias for [captureScreenshotBase64]. Returns `null` on API < 30, payment PIN screens,
+     * or DRM/FLAG_SECURE windows — callers should fall back to [extractUiTreeText].
+     */
+    suspend fun captureScreenBase64(maxDimensionPx: Int = 720, quality: Int = 72): String? {
+        return captureScreenshotBase64(maxDimensionPx, quality)
+    }
+
+    /**
+     * Alias for [extractUiTreeSummary], used as the primary UI-tree fallback when
+     * `takeScreenshot` returns `null` (e.g., DRM or FLAG_SECURE apps).
+     */
+    fun extractUiTreeText(maxItems: Int = 45): String = extractUiTreeSummary(maxItems)
+
+    /**
      * Produces a compact summary of clickable/editable nodes for ScreenAgentLoop.
      */
     fun extractUiTreeSummary(maxItems: Int = 45): String {

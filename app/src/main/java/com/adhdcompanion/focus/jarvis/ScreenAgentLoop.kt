@@ -63,7 +63,7 @@ class ScreenAgentLoop(
             ?: return ScreenAgentRunResult(
                 success = false,
                 stepsExecuted = 0,
-                spokenSummary = "Please enable Kairos Voice Control in Accessibility first, Hisham."
+                spokenSummary = "Please enable Kairos Voice Control in Accessibility first."
             )
 
         val apiKey = prefs.geminiApiKey?.trim().orEmpty()
@@ -71,7 +71,7 @@ class ScreenAgentLoop(
             return ScreenAgentRunResult(
                 success = false,
                 stepsExecuted = 0,
-                spokenSummary = "Please add your Gemini key in Settings first, Hisham."
+                spokenSummary = "Please add your Gemini key in Settings first."
             )
         }
 
@@ -81,7 +81,7 @@ class ScreenAgentLoop(
                 isScreenAgentRunning = true,
                 screenAgentStep = 0,
                 screenAgentMaxSteps = maxSteps,
-                statusText = "Starting task, Hisham…"
+                statusText = "Starting task…"
             )
         }
 
@@ -91,15 +91,15 @@ class ScreenAgentLoop(
         try {
             for (step in 1..maxSteps) {
                 if (JarvisAgentBus.isStopRequested()) {
-                    return ScreenAgentRunResult(false, executed, "Stopped agent as requested, Hisham.")
+                    return ScreenAgentRunResult(false, executed, "Stopped.")
                 }
 
                 if (service.isSensitivePaymentScreenActive()) {
-                    onSpeakUpdate("Payment PIN screen detected. Please finish manually, Hisham.")
+                    onSpeakUpdate("Payment PIN screen detected. Please finish manually.")
                     return ScreenAgentRunResult(
                         success = false,
                         stepsExecuted = executed,
-                        spokenSummary = "Paused for your manual UPI PIN entry, Hisham."
+                        spokenSummary = "Paused for manual UPI PIN entry."
                     )
                 }
 
@@ -111,8 +111,9 @@ class ScreenAgentLoop(
                     )
                 }
 
-                val screenshotB64 = service.captureScreenshotBase64(maxDimensionPx = 720, quality = 70)
-                val uiTree = service.extractUiTreeSummary(maxItems = 45)
+                val screenshotB64 = service.captureScreenBase64(maxDimensionPx = 720, quality = 70)
+                // When takeScreenshot returns null (DRM / FLAG_SECURE), UI-tree text still drives navigation.
+                val uiTree = service.extractUiTreeText(maxItems = 45)
                 val command = requestNextStep(
                     apiKey = apiKey,
                     goal = goal,
@@ -125,7 +126,7 @@ class ScreenAgentLoop(
                 ) ?: return ScreenAgentRunResult(
                     success = false,
                     stepsExecuted = executed,
-                    spokenSummary = "Lost track of the screen, Hisham."
+                    spokenSummary = "Lost track of the screen."
                 )
 
                 val ok = executeStep(service, command, onSpeakUpdate)
@@ -133,7 +134,7 @@ class ScreenAgentLoop(
                 stepLog.add("step $step: ${command.action}(${command.text.ifBlank { command.url }}) -> $ok")
 
                 if (command.action == "done") {
-                    val summary = command.reply.ifBlank { "Task complete, Hisham." }
+                    val summary = command.reply.ifBlank { "Task complete." }
                     return ScreenAgentRunResult(true, executed, summary)
                 }
 
@@ -143,7 +144,7 @@ class ScreenAgentLoop(
             return ScreenAgentRunResult(
                 success = false,
                 stepsExecuted = executed,
-                spokenSummary = "Reached $maxSteps steps without finishing, Hisham."
+                spokenSummary = "Reached $maxSteps steps without finishing."
             )
         } finally {
             JarvisAgentBus.updateState {
@@ -195,17 +196,20 @@ class ScreenAgentLoop(
         useComplexReasoning: Boolean
     ): ScreenStepCommand? = withContext(Dispatchers.IO) {
         val promptText = buildString {
-            append("Goal for Hisham: $goal\n")
+            append("Goal: $goal\n")
             append("Step $step of $maxSteps.\n")
             if (recentSteps.isNotEmpty()) {
                 append("Recent actions:\n${recentSteps.joinToString("\n")}\n")
+            }
+            if (screenshotBase64.isNullOrBlank()) {
+                append("(Screenshot unavailable — rely on UI tree nodes below.)\n")
             }
             append("Visible UI nodes:\n$uiTree\n\n")
             append(
                 """
 Respond with ONLY one JSON object (no markdown):
-{"action":"tap_text|tap_xy|type_text|enter|scroll_down|scroll_up|open_url|download_url|back|home|done","text":"","x":0,"y":0,"url":"","reply":"Short status for Hisham"}
-Rules: Never interact with UPI PIN or banking password screens; if seen, output action="done" asking Hisham to enter it manually.
+{"action":"tap_text|tap_xy|type_text|enter|scroll_down|scroll_up|open_url|download_url|back|home|done","text":"","x":0,"y":0,"url":"","reply":"Short natural status"}
+Rules: Never interact with UPI PIN or banking password screens; if seen, output action="done" asking the user to enter it manually.
 """.trimIndent()
             )
         }

@@ -128,12 +128,56 @@ class SecurePrefsManager(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SYNC_CALENDAR, value).apply()
 
     var autoExecuteMode: Boolean
-        get() = prefs.getBoolean(KEY_JARVIS_AUTO_EXECUTE, false)
+        get() = prefs.getBoolean(KEY_JARVIS_AUTO_EXECUTE, true)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_AUTO_EXECUTE, value).apply()
 
     var continuousVoiceEnabled: Boolean
         get() = prefs.getBoolean(KEY_JARVIS_CONTINUOUS_VOICE, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_CONTINUOUS_VOICE, value).apply()
+
+    /** Voice STT language mode: "auto" (English + Malayalam), "ml" (Malayalam), or "en" (English). */
+    var sttLanguageMode: String
+        get() = prefs.getString(KEY_STT_LANGUAGE_MODE, STT_LANG_AUTO) ?: STT_LANG_AUTO
+        set(value) {
+            val normalized = when (value) {
+                STT_LANG_ML, STT_LANG_EN, STT_LANG_AUTO -> value
+                else -> STT_LANG_AUTO
+            }
+            prefs.edit().putString(KEY_STT_LANGUAGE_MODE, normalized).apply()
+        }
+
+    var callSpeakerphoneEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CALL_SPEAKERPHONE, true)
+        set(value) = prefs.edit().putBoolean(KEY_CALL_SPEAKERPHONE, value).apply()
+
+    /** When ON and online, prefer cloud Neural TTS (MP3/WAV cached) for all replies, not only Malayalam. */
+    var preferNeuralCloudTts: Boolean
+        get() = prefs.getBoolean(KEY_PREFER_NEURAL_CLOUD_TTS, false)
+        set(value) = prefs.edit().putBoolean(KEY_PREFER_NEURAL_CLOUD_TTS, value).apply()
+
+    var cloudTtsEndpoint: String?
+        get() = prefs.getString(KEY_CLOUD_TTS_ENDPOINT, null)?.trim()?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_CLOUD_TTS_ENDPOINT, value?.trim()?.ifBlank { null }).apply()
+
+    var cloudTtsApiKey: String?
+        get() = prefs.getString(KEY_CLOUD_TTS_API_KEY, null)?.trim()?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_CLOUD_TTS_API_KEY, value?.trim()?.ifBlank { null }).apply()
+
+    var fallbackPinSalt: String?
+        get() = prefs.getString(KEY_FALLBACK_PIN_SALT, null)?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_FALLBACK_PIN_SALT, value).apply()
+
+    var fallbackPinHash: String?
+        get() = prefs.getString(KEY_FALLBACK_PIN_HASH, null)?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_FALLBACK_PIN_HASH, value).apply()
+
+    var pinFailedAttempts: Int
+        get() = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+        set(value) = prefs.edit().putInt(KEY_PIN_FAILED_ATTEMPTS, value.coerceAtLeast(0)).apply()
+
+    var pinLockoutUntilMillis: Long
+        get() = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL, 0L).coerceAtLeast(0L)
+        set(value) = prefs.edit().putLong(KEY_PIN_LOCKOUT_UNTIL, value.coerceAtLeast(0L)).apply()
 
     var enrolledFaceEmbedding: String?
         get() = prefs.getString(KEY_JARVIS_FACE_EMBEDDING, null)?.trim()?.ifBlank { null }
@@ -142,6 +186,8 @@ class SecurePrefsManager(context: Context) {
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
     fun hasGroqApiKey(): Boolean = !groqApiKey.isNullOrBlank()
+
+    fun hasCloudTtsConfig(): Boolean = !cloudTtsEndpoint.isNullOrBlank() && !cloudTtsApiKey.isNullOrBlank()
 
     fun hasAnyCloudKey(): Boolean = hasGroqApiKey() || hasApiKey()
 
@@ -169,8 +215,21 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_JARVIS_AUTO_EXECUTE = "jarvis_auto_execute_mode"
         private const val KEY_JARVIS_CONTINUOUS_VOICE = "jarvis_continuous_voice_enabled"
         private const val KEY_JARVIS_FACE_EMBEDDING = "jarvis_enrolled_face_embedding"
+        private const val KEY_STT_LANGUAGE_MODE = "jarvis_stt_language_mode"
+        private const val KEY_CALL_SPEAKERPHONE = "jarvis_call_speakerphone_enabled"
+        private const val KEY_PREFER_NEURAL_CLOUD_TTS = "jarvis_prefer_neural_cloud_tts"
+        private const val KEY_CLOUD_TTS_ENDPOINT = "jarvis_cloud_tts_endpoint"
+        private const val KEY_CLOUD_TTS_API_KEY = "jarvis_cloud_tts_api_key"
+        private const val KEY_FALLBACK_PIN_SALT = "jarvis_fallback_pin_salt"
+        private const val KEY_FALLBACK_PIN_HASH = "jarvis_fallback_pin_hash"
+        private const val KEY_PIN_FAILED_ATTEMPTS = "jarvis_pin_failed_attempts"
+        private const val KEY_PIN_LOCKOUT_UNTIL = "jarvis_pin_lockout_until_ms"
 
         const val VOICE_GEMINI_WITH_FALLBACK = "gemini_with_fallback"
         const val VOICE_ANDROID_ONLY = "android_only"
+
+        const val STT_LANG_AUTO = "auto"
+        const val STT_LANG_ML = "ml"
+        const val STT_LANG_EN = "en"
     }
 }

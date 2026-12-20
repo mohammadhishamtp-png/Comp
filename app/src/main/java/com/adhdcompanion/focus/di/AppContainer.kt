@@ -10,10 +10,12 @@ import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.data.ai.ActionRouter
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
+import com.adhdcompanion.focus.jarvis.CallAgentManager
 import com.adhdcompanion.focus.jarvis.FaceAuthManager
 import com.adhdcompanion.focus.jarvis.GroqWhisperTranscriber
 import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.ScreenAgentLoop
+import com.adhdcompanion.focus.jarvis.SecurityGateManager
 import com.adhdcompanion.focus.jarvis.WebDownloadAgent
 import com.adhdcompanion.focus.data.calendar.GoogleCalendarSyncManager
 import com.adhdcompanion.focus.data.local.AppDatabase
@@ -28,6 +30,7 @@ import com.adhdcompanion.focus.data.repository.StudyGroupRepository
 import com.adhdcompanion.focus.data.repository.StudyRepository
 import com.adhdcompanion.focus.speech.SpeechRecognitionManager
 import com.adhdcompanion.focus.tts.SpeechManager
+import com.adhdcompanion.focus.tts.TtsManager
 import com.google.firebase.firestore.FirebaseFirestore
 
 class AppContainer(context: Context) {
@@ -101,8 +104,12 @@ class AppContainer(context: Context) {
         HybridDoubtEngine(appContext, prefs, localLiteRtEngine)
     }
 
+    val ttsManager: TtsManager by lazy {
+        TtsManager(appContext, prefs)
+    }
+
     val speechManager: SpeechManager by lazy {
-        SpeechManager(appContext, geminiRepository, prefs)
+        SpeechManager(appContext, geminiRepository, prefs, ttsManager)
     }
 
     val speechRecognitionManager: SpeechRecognitionManager by lazy {
@@ -129,13 +136,23 @@ class AppContainer(context: Context) {
         GroqWhisperTranscriber(appContext, prefs)
     }
 
+    val securityGateManager: SecurityGateManager by lazy {
+        SecurityGateManager(appContext, prefs, speechManager)
+    }
+
+    val callAgentManager: CallAgentManager by lazy {
+        CallAgentManager(appContext, prefs, securityGateManager, speechManager)
+    }
+
     val jarvisActionExecutor: JarvisActionExecutor by lazy {
         JarvisActionExecutor(
             context = appContext,
             prefs = prefs,
             webDownloadAgent = webDownloadAgent,
             screenAgentLoop = screenAgentLoop,
-            speechManager = speechManager
+            speechManager = speechManager,
+            securityGateManager = securityGateManager,
+            callAgentManager = callAgentManager
         )
     }
 }

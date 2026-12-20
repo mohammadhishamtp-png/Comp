@@ -123,7 +123,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
             isVoiceCommandListening = false,
             isSpeaking = false,
             statusMessage = null,
-            jarvisLastReply = "Stopped, Hisham."
+            jarvisLastReply = "Stopped."
         )
     }
 
@@ -138,10 +138,10 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
             _uiState.value = _uiState.value.copy(
                 isVoiceCommandRouting = false,
                 statusMessage = null,
-                jarvisLastReply = "Stopped, Hisham.",
+                jarvisLastReply = "Stopped.",
                 isSpeaking = true
             )
-            container.speechManager.speakNativeOnly("Stopped, Hisham.") {
+            container.speechManager.speakSmart("Stopped.", forceLocal = true) {
                 _uiState.value = _uiState.value.copy(isSpeaking = false)
             }
             return
@@ -173,7 +173,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         command = routeResult.command,
                         faceCheckOverride = faceCheck,
                         onSpeakUpdate = { update ->
-                            container.speechManager.speakNativeOnly(update)
+                            container.speechManager.speakSmart(update, forceLocal = true)
                         }
                     )
                     JarvisAgentBus.recordTurn(spokenText, execResult.spokenReply)
@@ -186,7 +186,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         jarvisNeedsAccessibility = execResult.needsAccessibilitySettings,
                         isSpeaking = true
                     )
-                    container.speechManager.speakNativeOnly(execResult.spokenReply) {
+                    container.speechManager.speakSmart(execResult.spokenReply) {
                         _uiState.value = _uiState.value.copy(isSpeaking = false)
                     }
                 }
@@ -207,7 +207,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         jarvisLastReply = null,
                         isSpeaking = true
                     )
-                    container.speechManager.speakNativeOnly(routeResult.text) {
+                    container.speechManager.speakSmart(routeResult.text) {
                         _uiState.value = _uiState.value.copy(isSpeaking = false)
                     }
                 }

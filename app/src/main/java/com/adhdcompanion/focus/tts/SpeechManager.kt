@@ -1,12 +1,14 @@
 package com.adhdcompanion.focus.tts
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Base64
 import android.util.Log
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
@@ -31,7 +33,8 @@ import java.util.concurrent.ConcurrentHashMap
 class SpeechManager(
     private val context: Context,
     private val geminiRepository: GeminiRepository,
-    private val prefs: SecurePrefsManager
+    private val prefs: SecurePrefsManager,
+    private val ttsManager: TtsManager = TtsManager(context, prefs)
 ) {
     private var androidTts: TextToSpeech? = null
     private var androidTtsReady = false
@@ -111,39 +114,79 @@ class SpeechManager(
     }
 
     fun speak(text: String, onDone: (() -> Unit)? = null) {
-        if (text.isBlank()) {
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isBlank()) {
             onDone?.invoke()
             return
         }
+
+        // Route Malayalam or user-preferred Neural Cloud TTS through TtsManager cache + MediaPlayer first
+        if (ttsManager.shouldUseCloudTts(cleaned, forceLocal = false)) {
+            ttsManager.speakCloudOrFallback(
+                rawText = cleaned,
+                forceLocal = false,
+                onFallbackLocal = { fallbackText -> speakWithAndroidTts(fallbackText, onDone) },
+                onDone = onDone
+            )
+            return
+        }
+
         val wantsGemini = prefs.voicePreference == SecurePrefsManager.VOICE_GEMINI_WITH_FALLBACK &&
             prefs.hasApiKey()
 
         if (!wantsGemini) {
-            speakWithAndroidTts(text, onDone)
+            speakWithAndroidTts(cleaned, onDone)
             return
         }
 
         scope.launch {
-            val audio = runCatching { geminiRepository.generateSpeechAudio(text) }.getOrNull()
+            val audio = runCatching { geminiRepository.generateSpeechAudio(cleaned) }.getOrNull()
             if (audio?.data != null) {
                 val played = playBase64Audio(audio.data, audio.mimeType ?: "audio/mpeg", onDone)
-                if (!played) speakWithAndroidTts(text, onDone)
+                if (!played) speakWithAndroidTts(cleaned, onDone)
             } else {
-                speakWithAndroidTts(text, onDone)
+                speakWithAndroidTts(cleaned, onDone)
             }
         }
     }
 
     /**
-     * Speaks directly using Android's built-in TextToSpeech (zero network/MediaPlayer overhead),
-     * ideal for short Jarvis action confirmations on 4GB RAM tablets.
+     * Smart bilingual speech entry point for Kairos voice replies:
+     * - When [forceLocal] is `true` (security alerts, wake cues, stop cues): speaks instantly
+     *   via local Android `TextToSpeech` with zero network latency.
+     * - Otherwise: if Malayalam Unicode is detected OR `Prefer Neural Cloud TTS` is ON (and
+     *   network + encrypted endpoint/key are configured), plays cached/fetched MP3/WAV via
+     *   [TtsManager] `MediaPlayer`, falling back instantly to local Android `TextToSpeech` on any error.
      */
-    fun speakNativeOnly(text: String, onDone: (() -> Unit)? = null) {
-        if (text.isBlank()) {
+    fun speakSmart(text: String, forceLocal: Boolean = false, onDone: (() -> Unit)? = null) {
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isBlank()) {
             onDone?.invoke()
             return
         }
-        speakWithAndroidTts(text, onDone)
+        if (forceLocal || !ttsManager.shouldUseCloudTts(cleaned, forceLocal = false)) {
+            speakWithAndroidTts(cleaned, onDone)
+            return
+        }
+        ttsManager.speakCloudOrFallback(
+            rawText = cleaned,
+            forceLocal = false,
+            onFallbackLocal = { fallbackText -> speakWithAndroidTts(fallbackText, onDone) },
+            onDone = onDone
+        )
+    }
+
+    /**
+     * Speaks directly using Android's built-in TextToSpeech (zero network/MediaPlayer overhead),
+     * ideal for zero-latency security alerts, wake cues, and offline fallback.
+     */
+    fun speakNativeOnly(text: String, onDone: (() -> Unit)? = null) {
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        speakWithAndroidTts(cleaned, onDone)
     }
 
     /**
@@ -151,15 +194,17 @@ class SpeechManager(
      * used for `send_voice_note` sharing via FileProvider.
      */
     fun synthesizeToWavFile(text: String, outFile: File, onResult: (Boolean) -> Unit) {
+        val cleaned = sanitizeForSpeech(text)
         val tts = androidTts
-        if (tts == null || !androidTtsReady || text.isBlank()) {
+        if (tts == null || !androidTtsReady || cleaned.isBlank()) {
             mainHandler.post { onResult(false) }
             return
         }
+        applyBestVoiceForText(tts, cleaned)
         outFile.parentFile?.mkdirs()
         val utteranceId = "kairos_synth_${System.currentTimeMillis()}"
         fileSynthCallbacks[utteranceId] = onResult
-        val status = tts.synthesizeToFile(text, null, outFile, utteranceId)
+        val status = tts.synthesizeToFile(cleaned, null, outFile, utteranceId)
         if (status == TextToSpeech.ERROR) {
             fileSynthCallbacks.remove(utteranceId)
             mainHandler.post { onResult(false) }
@@ -167,24 +212,103 @@ class SpeechManager(
     }
 
     private fun speakWithAndroidTts(text: String, onDone: (() -> Unit)?) {
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isBlank()) {
+            onDone?.invoke()
+            return
+        }
         val tts = androidTts
         if (tts == null) {
             onDone?.invoke()
             return
         }
         if (!androidTtsReady) {
-            pendingText = text
+            pendingText = cleaned
             pendingOnDone = onDone
             return
         }
+        applyBestVoiceForText(tts, cleaned)
         val utteranceId = "kairos_tts_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
         pendingOnDone = onDone
-        val result = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val result = tts.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.ERROR) {
             pendingUtteranceId = null
             pendingOnDone = null
             onDone?.invoke()
+        }
+    }
+
+    private fun applyBestVoiceForText(tts: TextToSpeech, text: String) {
+        val hasMalayalam = MALAYALAM_REGEX.containsMatchIn(text)
+        val preferredLocale = when {
+            hasMalayalam -> Locale("ml", "IN")
+            prefs.sttLanguageMode == SecurePrefsManager.STT_LANG_ML &&
+                text.none { it.isLetter() && it.code < 128 } -> Locale("ml", "IN")
+            else -> Locale("en", "IN")
+        }
+        runCatching {
+            val bestVoice = selectBestVoice(tts, preferredLocale)
+            if (bestVoice != null) {
+                tts.voice = bestVoice
+            } else {
+                val res = tts.setLanguage(preferredLocale)
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts.language = if (hasMalayalam) Locale("ml") else Locale.getDefault()
+                }
+            }
+            tts.setSpeechRate(if (hasMalayalam) 0.94f else 0.98f)
+            tts.setPitch(1.0f)
+        }.onFailure { err ->
+            Log.w("SpeechManager", "Voice selection fallback: ${err.message}")
+        }
+    }
+
+    private fun selectBestVoice(tts: TextToSpeech, target: Locale): Voice? {
+        val voices = runCatching { tts.voices }.getOrNull()?.toList().orEmpty()
+        if (voices.isEmpty()) return null
+
+        val targetLang = target.language.lowercase(Locale.US)
+        val targetCountry = target.country.lowercase(Locale.US)
+
+        val candidates = voices.filter { v ->
+            val vLang = v.locale?.language?.lowercase(Locale.US).orEmpty()
+            vLang == targetLang || (targetLang == "en" && vLang == "en")
+        }
+        if (candidates.isEmpty()) return null
+
+        return candidates.maxByOrNull { voice ->
+            var score = 0
+            val vCountry = voice.locale?.country?.lowercase(Locale.US).orEmpty()
+            val vName = voice.name.lowercase(Locale.US)
+
+            // Prefer exact country match (e.g., ml-IN / en-IN), then en-US/en-GB
+            score += when {
+                vCountry == targetCountry && targetCountry.isNotEmpty() -> 400
+                targetLang == "en" && (vCountry == "us" || vCountry == "gb") -> 250
+                else -> 120
+            }
+
+            // Strongly prefer high / very-high quality voices
+            score += when {
+                voice.quality >= Voice.QUALITY_VERY_HIGH -> 350
+                voice.quality >= Voice.QUALITY_HIGH -> 250
+                voice.quality >= Voice.QUALITY_NORMAL -> 120
+                else -> 0
+            }
+
+            // Slightly prefer offline-ready voices to minimize latency on 4GB RAM tablet
+            if (!voice.isNetworkConnectionRequired) score += 60
+
+            // Prefer natural/neural/wavenet voices and penalize robotic engines
+            if (vName.contains("neural") || vName.contains("wavenet") || vName.contains("network") || vName.contains("x-")) {
+                score += 80
+            }
+            if (vName.contains("espeak") || vName.contains("pico") || vName.contains("robot") || vName.contains("compact")) {
+                score -= 500
+            }
+
+            score
         }
     }
 
@@ -264,22 +388,54 @@ class SpeechManager(
         return header + pcm
     }
 
-    fun stop() {
+    /**
+     * Unified barge-in stop: cancels in-flight cloud TTS requests, stops/resets/releases
+     * both MediaPlayer instances, and stops local Android TextToSpeech immediately.
+     */
+    fun stopSpeaking() {
         pendingText = null
         pendingOnDone = null
         pendingUtteranceId = null
         mainHandler.removeCallbacksAndMessages(null)
-        androidTts?.stop()
-        mediaPlayer?.let {
-            runCatching { it.stop() }
-            it.release()
+        ttsManager.stopSpeaking()
+        runCatching { androidTts?.stop() }
+        mediaPlayer?.let { mp ->
+            mediaPlayer = null
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.reset() }
+            runCatching { mp.release() }
         }
-        mediaPlayer = null
+    }
+
+    fun stop() {
+        stopSpeaking()
     }
 
     fun release() {
-        stop()
+        stopSpeaking()
+        ttsManager.release()
         androidTts?.shutdown()
         androidTts = null
+    }
+
+    companion object {
+        private val MALAYALAM_REGEX = Regex("[\\u0D00-\\u0D7F]")
+
+        /**
+         * Delegates to [TtsManager.sanitizeForSpeech] to strip Markdown, emojis, URLs,
+         * code blocks, inline JSON objects, and debug tags before speaking.
+         */
+        fun sanitizeForSpeech(raw: String): String = TtsManager.sanitizeForSpeech(raw)
+
+        /**
+         * Opens Android's Text-to-Speech settings so the user can select Google
+         * Speech Services and download high-quality Malayalam / English voices.
+         */
+        fun openTtsSettings(context: Context) {
+            val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+        }
     }
 }

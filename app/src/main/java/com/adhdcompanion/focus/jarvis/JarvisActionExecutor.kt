@@ -29,20 +29,23 @@ data class JarvisExecutionResult(
 )
 
 /**
- * Executes all 13 structured [JarvisActionCommand] actions for Hisham.
+ * Executes all 14 structured [JarvisActionCommand] actions autonomously.
  *
  * Safety invariants:
  * - `pay_upi` ONLY launches a standard `upi://pay` intent for manual user confirmation;
  *   it never auto-clicks or bypasses UPI PIN screens.
  * - `run_termux` accepts `~/storage/` paths only and rejects `/sdcard` or `/storage/emulated/`.
- * - When `faceCheckOverride` is [FaceAuthResult.Mismatch], execution is blocked with "Access restricted".
+ * - When `faceCheckOverride` is [FaceAuthResult.Mismatch] or security gate is suppressed,
+ *   [SecurityGateManager.triggerAccessRestrictedLock] locks down the session immediately.
  */
 class JarvisActionExecutor(
     context: Context,
     private val prefs: SecurePrefsManager,
     private val webDownloadAgent: WebDownloadAgent,
     private val screenAgentLoop: ScreenAgentLoop,
-    private val speechManager: SpeechManager
+    private val speechManager: SpeechManager,
+    private val securityGateManager: SecurityGateManager,
+    private val callAgentManager: CallAgentManager
 ) {
     private val appContext = context.applicationContext
 
@@ -51,10 +54,11 @@ class JarvisActionExecutor(
         faceCheckOverride: FaceAuthResult? = null,
         onSpeakUpdate: (String) -> Unit = {}
     ): JarvisExecutionResult {
-        if (faceCheckOverride is FaceAuthResult.Mismatch) {
+        if (faceCheckOverride is FaceAuthResult.Mismatch || securityGateManager.isGateSuppressed()) {
+            securityGateManager.triggerAccessRestrictedLock("Unauthorized face or locked gate")
             return JarvisExecutionResult(
                 success = false,
-                spokenReply = "Access restricted",
+                spokenReply = "Access restricted, Hisham.",
                 action = command.action
             )
         }
@@ -68,52 +72,74 @@ class JarvisActionExecutor(
             JarvisActionType.BROWSE_AND_DOWNLOAD -> handleBrowseAndDownload(command.params, onSpeakUpdate)
             JarvisActionType.AUTO_TASK, JarvisActionType.SCREEN_AGENT -> handleScreenAgent(command.action, command.params, onSpeakUpdate)
             JarvisActionType.FIND_FILE -> handleFindFile(command.params)
+            JarvisActionType.PLACE_CALL -> handlePlaceCall(command.params, command.reply, onSpeakUpdate)
             JarvisActionType.SEND_VOICE_NOTE -> handleSendVoiceNote(command.params, command.reply)
             JarvisActionType.SEND_WHATSAPP -> handleSendWhatsApp(command.params, command.reply)
             JarvisActionType.SEND_SMS -> handleSendSms(command.params, command.reply)
             JarvisActionType.SPEAK_ONLY -> JarvisExecutionResult(
                 success = true,
-                spokenReply = command.reply.ifBlank { "Done, Hisham." },
+                spokenReply = command.reply.ifBlank { "Done." },
                 action = JarvisActionType.SPEAK_ONLY
             )
         }
     }
 
+    private fun handlePlaceCall(
+        params: JarvisActionParams,
+        reply: String,
+        onSpeakUpdate: (String) -> Unit
+    ): JarvisExecutionResult {
+        val target = params.contactOrNumber.ifBlank { params.contact }.trim()
+        val script = params.spokenMessage.ifBlank { params.message }.trim()
+        val res = callAgentManager.placeCall(
+            contactOrNumber = target,
+            spokenMessage = script,
+            onStatusUpdate = onSpeakUpdate
+        )
+        return JarvisExecutionResult(
+            success = res.success,
+            spokenReply = if (res.success && script.isBlank()) reply.ifBlank { res.message } else res.message,
+            action = JarvisActionType.PLACE_CALL
+        )
+    }
+
     private fun handleOpenApp(params: JarvisActionParams, reply: String): JarvisExecutionResult {
         val spokenName = params.appName.trim()
         if (spokenName.isBlank()) {
-            return JarvisExecutionResult(false, "Which app should I open, Hisham?", JarvisActionType.OPEN_APP)
+            return JarvisExecutionResult(false, "Which app should I open?", JarvisActionType.OPEN_APP)
         }
         val pm = appContext.packageManager
         val matchedPackage = resolveLaunchablePackage(pm, spokenName)
-            ?: return JarvisExecutionResult(false, "I couldn't find $spokenName, Hisham.", JarvisActionType.OPEN_APP)
+            ?: return JarvisExecutionResult(false, "I couldn't find $spokenName.", JarvisActionType.OPEN_APP)
 
         val launchIntent = pm.getLaunchIntentForPackage(matchedPackage)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } ?: return JarvisExecutionResult(false, "$spokenName can't be launched, Hisham.", JarvisActionType.OPEN_APP)
+        } ?: return JarvisExecutionResult(false, "$spokenName can't be launched.", JarvisActionType.OPEN_APP)
 
         return runCatching {
             appContext.startActivity(launchIntent)
-            JarvisExecutionResult(true, reply.ifBlank { "Opening $spokenName, Hisham." }, JarvisActionType.OPEN_APP)
+            JarvisExecutionResult(true, reply.ifBlank { "Opening $spokenName." }, JarvisActionType.OPEN_APP)
         }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open $spokenName, Hisham.", JarvisActionType.OPEN_APP)
+            JarvisExecutionResult(false, "Couldn't open $spokenName.", JarvisActionType.OPEN_APP)
         }
     }
 
     private fun handleLockDevice(reply: String): JarvisExecutionResult {
         val service = JarvisAccessibilityService.instance
-            ?: return JarvisExecutionResult(
-                success = false,
-                spokenReply = "Enable Kairos Voice Control in Accessibility first, Hisham.",
-                action = JarvisActionType.LOCK_DEVICE,
-                needsAccessibilitySettings = true
-            )
-        val ok = service.lockScreen()
-        return if (ok) {
-            JarvisExecutionResult(true, reply.ifBlank { "Locking now, Hisham." }, JarvisActionType.LOCK_DEVICE)
-        } else {
-            JarvisExecutionResult(false, "Couldn't lock the screen right now, Hisham.", JarvisActionType.LOCK_DEVICE)
+        if (service != null && service.lockScreen()) {
+            return JarvisExecutionResult(true, reply.ifBlank { "Locking now." }, JarvisActionType.LOCK_DEVICE)
         }
+        val lockedViaAdmin = securityGateManager.isDeviceAdminActive() &&
+            securityGateManager.triggerAccessRestrictedLock("Manual lock_device command")
+        if (lockedViaAdmin) {
+            return JarvisExecutionResult(true, reply.ifBlank { "Locking now." }, JarvisActionType.LOCK_DEVICE)
+        }
+        return JarvisExecutionResult(
+            success = false,
+            spokenReply = "Enable Kairos Voice Control in Accessibility first.",
+            action = JarvisActionType.LOCK_DEVICE,
+            needsAccessibilitySettings = true
+        )
     }
 
     private fun handlePayUpi(params: JarvisActionParams, reply: String): JarvisExecutionResult {
@@ -123,7 +149,7 @@ class JarvisActionExecutor(
 
         if (upiId.isBlank() || amount.isBlank()) {
             val missing = if (upiId.isBlank()) "the UPI ID" else "the amount"
-            return JarvisExecutionResult(false, "Hisham, what is $missing?", JarvisActionType.PAY_UPI)
+            return JarvisExecutionResult(false, "What is $missing?", JarvisActionType.PAY_UPI)
         }
 
         val uri = Uri.Builder()
@@ -143,24 +169,24 @@ class JarvisActionExecutor(
             appContext.startActivity(intent)
             JarvisExecutionResult(
                 success = true,
-                spokenReply = reply.ifBlank { "Please confirm the UPI payment manually, Hisham." },
+                spokenReply = reply.ifBlank { "Confirm the UPI PIN manually." },
                 action = JarvisActionType.PAY_UPI
             )
         }.getOrElse {
-            JarvisExecutionResult(false, "No UPI app found to handle this payment, Hisham.", JarvisActionType.PAY_UPI)
+            JarvisExecutionResult(false, "No UPI app found to handle this payment.", JarvisActionType.PAY_UPI)
         }
     }
 
     private fun handleRunTermux(params: JarvisActionParams, reply: String): JarvisExecutionResult {
         val script = params.script.trim()
         if (script.isBlank()) {
-            return JarvisExecutionResult(false, "Which Termux script should I run, Hisham?", JarvisActionType.RUN_TERMUX)
+            return JarvisExecutionResult(false, "Which Termux script should I run?", JarvisActionType.RUN_TERMUX)
         }
         val lower = script.lowercase(Locale.ROOT)
         if (lower.contains("/sdcard") || lower.contains("/storage/emulated")) {
             return JarvisExecutionResult(
                 success = false,
-                spokenReply = "Please use tilde storage paths instead of sdcard, Hisham.",
+                spokenReply = "Please use tilde storage paths instead of sdcard.",
                 action = JarvisActionType.RUN_TERMUX
             )
         }
@@ -174,22 +200,22 @@ class JarvisActionExecutor(
 
         return runCatching {
             appContext.startService(intent)
-            JarvisExecutionResult(true, reply.ifBlank { "Running that in Termux, Hisham." }, JarvisActionType.RUN_TERMUX)
+            JarvisExecutionResult(true, reply.ifBlank { "Running that in Termux." }, JarvisActionType.RUN_TERMUX)
         }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't reach Termux. Check allow-external-apps, Hisham.", JarvisActionType.RUN_TERMUX)
+            JarvisExecutionResult(false, "Couldn't reach Termux. Check allow-external-apps.", JarvisActionType.RUN_TERMUX)
         }
     }
 
     private fun handleOpenUrl(params: JarvisActionParams, reply: String): JarvisExecutionResult {
         val safeUrl = webDownloadAgent.normalizeUrl(params.url)
-            ?: return JarvisExecutionResult(false, "I need a valid web link, Hisham.", JarvisActionType.OPEN_URL)
+            ?: return JarvisExecutionResult(false, "I need a valid web link.", JarvisActionType.OPEN_URL)
         return runCatching {
             appContext.startActivity(
                 Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-            JarvisExecutionResult(true, reply.ifBlank { "Opening that link, Hisham." }, JarvisActionType.OPEN_URL)
+            JarvisExecutionResult(true, reply.ifBlank { "Opening that link." }, JarvisActionType.OPEN_URL)
         }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open that link, Hisham.", JarvisActionType.OPEN_URL)
+            JarvisExecutionResult(false, "Couldn't open that link.", JarvisActionType.OPEN_URL)
         }
     }
 
@@ -213,7 +239,7 @@ class JarvisActionExecutor(
     ): JarvisExecutionResult {
         val goal = params.goal.ifBlank { params.query.ifBlank { params.message } }.trim()
         if (goal.isBlank()) {
-            return JarvisExecutionResult(false, "Tell me what you want me to do on screen, Hisham.", action)
+            return JarvisExecutionResult(false, "Tell me what you want me to do on screen.", action)
         }
         val res = screenAgentLoop.runGoal(goal = goal, onSpeakUpdate = onSpeakUpdate)
         val needsA11y = !res.success && JarvisAccessibilityService.instance == null
@@ -229,7 +255,7 @@ class JarvisActionExecutor(
     private suspend fun handleSendVoiceNote(params: JarvisActionParams, reply: String): JarvisExecutionResult {
         val msg = params.message.trim()
         if (msg.isBlank()) {
-            return JarvisExecutionResult(false, "What should I say in the voice note, Hisham?", JarvisActionType.SEND_VOICE_NOTE)
+            return JarvisExecutionResult(false, "What should I say in the voice note?", JarvisActionType.SEND_VOICE_NOTE)
         }
 
         val voiceDir = File(appContext.cacheDir, "voice_notes").apply { mkdirs() }
@@ -241,7 +267,7 @@ class JarvisActionExecutor(
             }
         }
         if (!synthesized || !wavFile.exists()) {
-            return JarvisExecutionResult(false, "Couldn't synthesize the voice note, Hisham.", JarvisActionType.SEND_VOICE_NOTE)
+            return JarvisExecutionResult(false, "Couldn't synthesize the voice note.", JarvisActionType.SEND_VOICE_NOTE)
         }
 
         val contentUri = FileProvider.getUriForFile(
@@ -266,7 +292,7 @@ class JarvisActionExecutor(
         }.getOrDefault(false)
 
         if (!launched) {
-            return JarvisExecutionResult(false, "WhatsApp isn't available right now, Hisham.", JarvisActionType.SEND_VOICE_NOTE)
+            return JarvisExecutionResult(false, "WhatsApp isn't available right now.", JarvisActionType.SEND_VOICE_NOTE)
         }
 
         if (prefs.autoExecuteMode) {
@@ -276,7 +302,7 @@ class JarvisActionExecutor(
 
         return JarvisExecutionResult(
             success = true,
-            spokenReply = reply.ifBlank { "Voice note ready in WhatsApp, Hisham." },
+            spokenReply = reply.ifBlank { "Voice note ready in WhatsApp." },
             action = JarvisActionType.SEND_VOICE_NOTE
         )
     }
@@ -285,7 +311,7 @@ class JarvisActionExecutor(
         val msg = params.message.trim()
         val contact = params.contact.trim()
         if (msg.isBlank()) {
-            return JarvisExecutionResult(false, "What should I send on WhatsApp, Hisham?", JarvisActionType.SEND_WHATSAPP)
+            return JarvisExecutionResult(false, "What should I send on WhatsApp?", JarvisActionType.SEND_WHATSAPP)
         }
         val phone = lookupContactPhone(contact)?.filter { it.isDigit() }
         val intent = if (!phone.isNullOrBlank()) {
@@ -304,9 +330,9 @@ class JarvisActionExecutor(
         }
         return runCatching {
             appContext.startActivity(intent)
-            JarvisExecutionResult(true, reply.ifBlank { "Opened WhatsApp for you, Hisham." }, JarvisActionType.SEND_WHATSAPP)
+            JarvisExecutionResult(true, reply.ifBlank { "Opened WhatsApp." }, JarvisActionType.SEND_WHATSAPP)
         }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open WhatsApp, Hisham.", JarvisActionType.SEND_WHATSAPP)
+            JarvisExecutionResult(false, "Couldn't open WhatsApp.", JarvisActionType.SEND_WHATSAPP)
         }
     }
 
@@ -314,7 +340,7 @@ class JarvisActionExecutor(
         val msg = params.message.trim()
         val contact = params.contact.trim()
         if (msg.isBlank() || contact.isBlank()) {
-            return JarvisExecutionResult(false, "Hisham, tell me who to text and the message.", JarvisActionType.SEND_SMS)
+            return JarvisExecutionResult(false, "Tell me who to text and the message.", JarvisActionType.SEND_SMS)
         }
         val phone = lookupContactPhone(contact) ?: contact.filter { it.isDigit() || it == '+' }
         val hasSmsPerm = ContextCompat.checkSelfPermission(
@@ -333,7 +359,7 @@ class JarvisActionExecutor(
                 true
             }.getOrDefault(false)
             if (sent) {
-                return JarvisExecutionResult(true, reply.ifBlank { "Text sent, Hisham." }, JarvisActionType.SEND_SMS)
+                return JarvisExecutionResult(true, reply.ifBlank { "Text sent." }, JarvisActionType.SEND_SMS)
             }
         }
 
@@ -343,9 +369,9 @@ class JarvisActionExecutor(
         }
         return runCatching {
             appContext.startActivity(fallback)
-            JarvisExecutionResult(true, "Opened Messages for you, Hisham.", JarvisActionType.SEND_SMS)
+            JarvisExecutionResult(true, "Opened Messages.", JarvisActionType.SEND_SMS)
         }.getOrElse {
-            JarvisExecutionResult(false, "Couldn't open Messages, Hisham.", JarvisActionType.SEND_SMS)
+            JarvisExecutionResult(false, "Couldn't open Messages.", JarvisActionType.SEND_SMS)
         }
     }
 
@@ -399,6 +425,7 @@ class JarvisActionExecutor(
 
         val SENSITIVE_ACTIONS: Set<JarvisActionType> = setOf(
             JarvisActionType.PAY_UPI,
+            JarvisActionType.PLACE_CALL,
             JarvisActionType.SEND_WHATSAPP,
             JarvisActionType.SEND_VOICE_NOTE,
             JarvisActionType.SEND_SMS,

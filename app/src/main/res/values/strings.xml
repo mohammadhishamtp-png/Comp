@@ -4,5 +4,7 @@
     <string name="accessibility_service_description">Detects when a blocked distracting app opens during your scheduled focus lock windows and gently redirects you back to Kairos. Also guards Kairos\'s own lock rules and App Info during active sessions.</string>
     <string name="notification_blocker_label">Kairos Notification Shield</string>
     <string name="jarvis_accessibility_service_label">Kairos Voice Control</string>
-    <string name="jarvis_accessibility_service_description">Helps Hisham run voice actions, lock the screen, and navigate apps on request. Never reads or automates UPI PIN screens.</string>
+    <string name="jarvis_accessibility_service_description">Runs voice actions, locks the screen, and navigates apps on request. Never reads or automates UPI PIN screens.</string>
+    <string name="device_admin_label">Kairos Security Lock</string>
+    <string name="device_admin_description">Allows Kairos to lock the device screen as a fallback when an unauthorized session is detected.</string>
 </resources>

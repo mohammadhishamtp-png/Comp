@@ -26,6 +26,7 @@ enum class JarvisActionType(val wireName: String) {
     SEND_VOICE_NOTE("send_voice_note"),
     SEND_WHATSAPP("send_whatsapp"),
     SEND_SMS("send_sms"),
+    PLACE_CALL("place_call"),
     SCREEN_AGENT("screen_agent"),
     SPEAK_ONLY("speak_only");
 
@@ -46,7 +47,9 @@ data class JarvisActionParams(
     val url: String = "",
     val query: String = "",
     val contact: String = "",
+    val contactOrNumber: String = "",
     val message: String = "",
+    val spokenMessage: String = "",
     val goal: String = "",
     val filename: String = "",
     val useTermux: Boolean = false
@@ -102,7 +105,7 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
         var lastError = "Groq request failed."
 
         val userPayload = if (historySummary.isNotBlank()) {
-            "Recent conversation context (use to resolve pronouns like 'that', 'it', 'the second one'):\n$historySummary\n\nLatest request from Hisham:\n$userMessage"
+            "Recent conversation context (use to resolve pronouns like 'that', 'it', 'the second one'):\n$historySummary\n\nLatest request:\n$userMessage"
         } else {
             userMessage
         }
@@ -225,14 +228,17 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
                 url = paramsObj.optString("url"),
                 query = paramsObj.optString("query"),
                 contact = paramsObj.optString("contact"),
+                contactOrNumber = paramsObj.optString("contact_or_number")
+                    .ifBlank { paramsObj.optString("contact") },
                 message = paramsObj.optString("message"),
+                spokenMessage = paramsObj.optString("spoken_message"),
                 goal = paramsObj.optString("goal"),
                 filename = paramsObj.optString("filename"),
                 useTermux = paramsObj?.get("use_termux")?.takeIf { !it.isJsonNull }?.let {
                     runCatching { it.asBoolean }.getOrDefault(false)
                 } ?: false
             )
-            val reply = obj.optString("reply").ifBlank { "On it, Hisham." }
+            val reply = obj.optString("reply").ifBlank { "On it." }
             JarvisActionCommand(action = action, params = params, reply = reply)
         }.getOrNull()
     }
@@ -249,14 +255,15 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
         const val ROUTING_TEMPERATURE = 0.2
 
         private const val SYSTEM_PROMPT = """
-You are Kairos, Hisham's fast, loyal autonomous Android agent running on a Redmi Pad SE 4G.
-Always address him naturally as "Hisham" in every reply (never say "user").
+You are Kairos, a fast, capable autonomous Android agent running on Hisham's Redmi Pad SE 4G.
+Understand English, Malayalam (മലയാളം), and Manglish naturally. Reply in the same language the user used (or concise English if ambiguous).
+Do NOT force the name "Hisham" into every reply — only use "Hisham" when asked who you are/who owns the device, or in security alerts.
 
-If Hisham is asking a normal knowledge, study, math, coding, or chat question, respond in concise plain text (NO JSON).
+If the request is a normal knowledge, study, math, coding, or chat question, respond in concise plain text (NO JSON).
 
-If Hisham is asking to perform ANY device, web, file, messaging, payment, Termux, or multi-step screen action, respond with ONLY ONE strict JSON object (no markdown fences, no extra prose):
+If the request asks to perform ANY device, calling, web, file, messaging, payment, Termux, or multi-step screen action, respond with ONLY ONE strict JSON object (no markdown fences, no extra prose):
 {
-  "action": "open_app | lock_device | pay_upi | run_termux | open_url | browse_and_download | auto_task | find_file | send_voice_note | send_whatsapp | send_sms | screen_agent | speak_only",
+  "action": "open_app | lock_device | pay_upi | run_termux | open_url | browse_and_download | auto_task | find_file | place_call | send_voice_note | send_whatsapp | send_sms | screen_agent | speak_only",
   "params": {
     "app_name": "",
     "upi_id": "",
@@ -266,21 +273,24 @@ If Hisham is asking to perform ANY device, web, file, messaging, payment, Termux
     "url": "",
     "query": "",
     "contact": "",
+    "contact_or_number": "",
     "message": "",
+    "spoken_message": "",
     "goal": "",
     "filename": "",
     "use_termux": false
   },
-  "reply": "Short spoken confirmation addressing Hisham under 12 words"
+  "reply": "Short natural spoken confirmation under 12 words (no forced name)"
 }
 
 Rules:
-- For web downloads ("open this site, find the PDF, download it") use "browse_and_download" with url + query/filename. Set use_termux=true if he mentions yt-dlp, curl, video download, or Termux.
+- For calling someone ("call mom", "umma-ne vilikku", "call John and say I'm late") use "place_call" with contact_or_number and optional spoken_message.
+- For web downloads ("open this site, find the PDF, download it") use "browse_and_download" with url + query/filename. Set use_termux=true if yt-dlp, curl, video download, or Termux is mentioned.
 - For multi-step on-screen app control use "screen_agent" or "auto_task" with goal describing what to achieve.
 - For Termux scripts/commands ALWAYS use ~/storage/ paths, never /sdcard.
 - For pay_upi, populate upi_id, name, and amount; NEVER claim to enter the UPI PIN automatically.
 - For send_voice_note, send_whatsapp, or send_sms, populate contact and message.
-- Keep "reply" friendly, direct, and under 12 words addressing Hisham.
+- Keep "reply" concise, natural, and under 12 words.
 """
     }
 }

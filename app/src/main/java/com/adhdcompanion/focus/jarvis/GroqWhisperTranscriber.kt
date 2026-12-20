@@ -37,7 +37,8 @@ sealed interface WhisperResult {
 /**
  * Zero-tick primary STT engine using Android [AudioRecord] (16kHz mono PCM)
  * + RMS voice-activity gate + 1200ms silence cutoff + Groq Whisper
- * (`whisper-large-v3-turbo`, `language=en`).
+ * (`whisper-large-v3-turbo`).
+ * Supports Auto (English + Malayalam), Malayalam (`ml`), and English (`en`).
  *
  * Eliminates Android's SpeechRecognizer start/stop chime completely.
  * Temp WAV files are stored in `cacheDir` and deleted immediately after upload.
@@ -185,7 +186,13 @@ class GroqWhisperTranscriber(
 
     private fun uploadToGroqWhisper(groqKey: String, wavFile: File): WhisperResult {
         val wavMediaType = "audio/wav".toMediaType()
-        val multipartBody = MultipartBody.Builder()
+        val languageParam = when (prefs.sttLanguageMode) {
+            SecurePrefsManager.STT_LANG_ML -> "ml"
+            SecurePrefsManager.STT_LANG_EN -> "en"
+            else -> null // Auto mode: omit language field so Whisper detects English + Malayalam
+        }
+
+        val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
                 "file",
@@ -193,9 +200,16 @@ class GroqWhisperTranscriber(
                 wavFile.asRequestBody(wavMediaType)
             )
             .addFormDataPart("model", WHISPER_MODEL)
-            .addFormDataPart("language", WHISPER_LANGUAGE)
             .addFormDataPart("temperature", "0")
-            .build()
+
+        if (!languageParam.isNullOrBlank()) {
+            builder.addFormDataPart("language", languageParam)
+        } else {
+            // Gentle bilingual prompt helps Whisper preserve Manglish/English + Malayalam script
+            builder.addFormDataPart("prompt", "English and Malayalam voice commands for Kairos.")
+        }
+
+        val multipartBody = builder.build()
 
         val request = Request.Builder()
             .url(GROQ_TRANSCRIPTIONS_URL)
@@ -273,7 +287,6 @@ class GroqWhisperTranscriber(
     companion object {
         private const val GROQ_TRANSCRIPTIONS_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
         const val WHISPER_MODEL = "whisper-large-v3-turbo"
-        const val WHISPER_LANGUAGE = "en"
 
         private const val SAMPLE_RATE_HZ = 16_000
         private const val CHANNELS = 1

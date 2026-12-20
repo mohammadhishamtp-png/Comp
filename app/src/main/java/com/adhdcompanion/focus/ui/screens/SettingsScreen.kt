@@ -43,10 +43,12 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -93,7 +95,9 @@ import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.jarvis.FaceAuthResult
 import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
 import com.adhdcompanion.focus.jarvis.JarvisForegroundService
+import com.adhdcompanion.focus.jarvis.PinVerifyResult
 import com.adhdcompanion.focus.model.ExamCategoryCatalog
+import com.adhdcompanion.focus.tts.SpeechManager
 import com.adhdcompanion.focus.ui.components.AmoledCard
 import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
 import com.adhdcompanion.focus.ui.components.KairosCompactMark
@@ -178,14 +182,24 @@ fun SettingsScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var autoExecuteMode by remember { mutableStateOf(prefs.autoExecuteMode) }
     var continuousVoiceEnabled by remember { mutableStateOf(prefs.continuousVoiceEnabled) }
+    var sttLanguageMode by remember { mutableStateOf(prefs.sttLanguageMode) }
+    var callSpeakerphoneEnabled by remember { mutableStateOf(prefs.callSpeakerphoneEnabled) }
+    var preferNeuralCloudTts by remember { mutableStateOf(prefs.preferNeuralCloudTts) }
+    var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
+    var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
+    var cloudTtsKeyVisible by remember { mutableStateOf(false) }
+    var showFallbackPinDialog by remember { mutableStateOf(false) }
+    var fallbackPinInput by remember { mutableStateOf("") }
+    var fallbackPinFeedback by remember { mutableStateOf<String?>(null) }
+    var deviceAdminActive by remember { mutableStateOf(container.securityGateManager.isDeviceAdminActive()) }
     var isEnrollingFace by remember { mutableStateOf(false) }
     var faceStatusText by remember {
         mutableStateOf(
             when {
                 !container.faceAuthManager.isModelAvailable() ->
                     "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
-                container.faceAuthManager.isFaceEnrolled() -> "Hisham's Face-ID is enrolled."
-                else -> "Ready to enroll Hisham's Face-ID."
+                container.faceAuthManager.isFaceEnrolled() -> "Owner Face-ID is enrolled."
+                else -> "Ready to enroll owner Face-ID."
             }
         )
     }
@@ -195,11 +209,12 @@ fun SettingsScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 jarvisA11yEnabled = JarvisAccessibilityService.isServiceEnabled(context)
+                deviceAdminActive = container.securityGateManager.isDeviceAdminActive()
                 faceStatusText = when {
                     !container.faceAuthManager.isModelAvailable() ->
                         "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
-                    container.faceAuthManager.isFaceEnrolled() -> "Hisham's Face-ID is enrolled."
-                    else -> "Ready to enroll Hisham's Face-ID."
+                    container.faceAuthManager.isFaceEnrolled() -> "Owner Face-ID is enrolled."
+                    else -> "Ready to enroll owner Face-ID."
                 }
             }
         }
@@ -811,7 +826,7 @@ fun SettingsScreen(
                                 color = OnAmoled
                             )
                             Text(
-                                "Skips extra confirmations when Hisham's Face-ID matches. UPI PIN stays manual.",
+                                "ON by default: executes actions directly with no per-action confirmation. UPI PIN stays manual.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnAmoledMuted
                             )
@@ -856,6 +871,8 @@ fun SettingsScreen(
                                 if (enabled) {
                                     val perms = buildList {
                                         add(Manifest.permission.RECORD_AUDIO)
+                                        add(Manifest.permission.CALL_PHONE)
+                                        add(Manifest.permission.READ_PHONE_STATE)
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                             add(Manifest.permission.POST_NOTIFICATIONS)
                                         }
@@ -938,7 +955,280 @@ fun SettingsScreen(
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    // Voice Language Selector (Groq Whisper + SpeechRecognizer fallback)
+                    Text(
+                        "Voice Recognition Language",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnAmoled
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Auto detects English & Malayalam / Manglish via Whisper.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnAmoledMuted
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val langOptions = listOf(
+                            SecurePrefsManager.STT_LANG_AUTO to "Auto (EN+ML)",
+                            SecurePrefsManager.STT_LANG_ML to "Malayalam",
+                            SecurePrefsManager.STT_LANG_EN to "English"
+                        )
+                        langOptions.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = sttLanguageMode == mode,
+                                onClick = {
+                                    sttLanguageMode = mode
+                                    prefs.sttLanguageMode = mode
+                                },
+                                label = {
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("stt_lang_chip_$mode")
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    // Call Speakerphone Toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Speakerphone for Scripted Calls",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Plays spoken message on speaker when call connects (firmware may block cellular uplink).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = callSpeakerphoneEnabled,
+                            onCheckedChange = { enabled ->
+                                callSpeakerphoneEnabled = enabled
+                                prefs.callSpeakerphoneEnabled = enabled
+                            },
+                            modifier = Modifier.testTag("jarvis_call_speakerphone_switch")
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    // Neural Cloud TTS Fallback (HyperOS Malayalam/Natural voice via MediaPlayer + disk cache)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Prefer Neural Cloud TTS",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Streams cached MP3/WAV via MediaPlayer (auto-used for Malayalam when configured; instant local fallback if offline).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = preferNeuralCloudTts,
+                            onCheckedChange = { enabled ->
+                                preferNeuralCloudTts = enabled
+                                prefs.preferNeuralCloudTts = enabled
+                            },
+                            modifier = Modifier.testTag("neural_cloud_tts_switch")
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = cloudTtsEndpoint,
+                        onValueChange = {
+                            cloudTtsEndpoint = it
+                            prefs.cloudTtsEndpoint = it.trim().ifBlank { null }
+                        },
+                        label = { Text("Cloud TTS endpoint URL") },
+                        placeholder = { Text("https://texttospeech.googleapis.com/v1/text:synthesize") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_tts_endpoint_input")
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = cloudTtsApiKey,
+                        onValueChange = {
+                            cloudTtsApiKey = it
+                            prefs.cloudTtsApiKey = it.trim().ifBlank { null }
+                        },
+                        label = { Text("Cloud TTS API key") },
+                        singleLine = true,
+                        visualTransformation = if (cloudTtsKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { cloudTtsKeyVisible = !cloudTtsKeyVisible }) {
+                                Icon(
+                                    if (cloudTtsKeyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = "Toggle Cloud TTS key visibility"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_tts_api_key_input")
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Stored encrypted locally. Audio cached in cacheDir/tts_* (24h TTL, max 20 clips).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnAmoledMuted
+                    )
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    // Security Fallback PIN, Device Admin Lock & TTS Voice Settings
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                fallbackPinInput = ""
+                                fallbackPinFeedback = null
+                                showFallbackPinDialog = true
+                            },
+                            border = BorderStroke(0.75.dp, FocusCyan.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("jarvis_fallback_pin_button")
+                        ) {
+                            Text("Fallback Unlock", color = OnAmoled, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { SpeechManager.openTtsSettings(context) },
+                            border = BorderStroke(0.75.dp, AmoledOutline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("jarvis_tts_settings_button")
+                        ) {
+                            Text("TTS Voices", color = OnAmoled, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (!deviceAdminActive) {
+                                runCatching {
+                                    context.startActivity(container.securityGateManager.buildEnableDeviceAdminIntent())
+                                }
+                            } else {
+                                Toast.makeText(context, "Device Admin lock fallback is active.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        border = BorderStroke(0.75.dp, AmoledOutline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("jarvis_device_admin_button")
+                    ) {
+                        Text(
+                            if (deviceAdminActive) "Device Admin Lock Fallback: Active" else "Enable Device Admin Lock Fallback",
+                            color = if (deviceAdminActive) FocusEmerald else OnAmoledMuted
+                        )
+                    }
                 }
+            }
+
+            if (showFallbackPinDialog) {
+                val lockoutSec = container.securityGateManager.remainingLockoutSeconds()
+                AlertDialog(
+                    onDismissRequest = { showFallbackPinDialog = false },
+                    title = { Text("Fallback Security Unlock") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Use this password when camera Face-ID is unavailable. Verified via salted SHA-256 with cooldown protection.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                            OutlinedTextField(
+                                value = fallbackPinInput,
+                                onValueChange = { fallbackPinInput = it },
+                                label = { Text("Fallback password") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("fallback_pin_input")
+                            )
+                            val displayMsg = fallbackPinFeedback ?: if (lockoutSec > 0L) {
+                                "Locked out. Try again in ${lockoutSec}s."
+                            } else null
+                            displayMsg?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (it.startsWith("Unlocked")) FocusEmerald else FocusCoral
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                when (val res = container.securityGateManager.verifyFallbackPin(fallbackPinInput)) {
+                                    PinVerifyResult.Success -> {
+                                        fallbackPinFeedback = "Unlocked."
+                                        Toast.makeText(context, "Security gate unlocked.", Toast.LENGTH_SHORT).show()
+                                        showFallbackPinDialog = false
+                                    }
+                                    is PinVerifyResult.Invalid -> {
+                                        fallbackPinFeedback = "Incorrect password (${res.remainingAttemptsBeforeCooldown} left before cooldown)."
+                                    }
+                                    is PinVerifyResult.LockedOut -> {
+                                        fallbackPinFeedback = "Too many attempts. Cooldown: ${res.remainingSeconds}s."
+                                    }
+                                }
+                            },
+                            modifier = Modifier.testTag("fallback_pin_verify_button")
+                        ) {
+                            Text("Unlock")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showFallbackPinDialog = false }) {
+                            Text("Close")
+                        }
+                    }
+                )
             }
 
             Spacer(Modifier.height(24.dp))
@@ -1092,6 +1382,9 @@ fun SettingsScreen(
                 onClick = {
                     prefs.groqApiKey = groqApiKey.trim().ifBlank { null }
                     prefs.geminiApiKey = apiKey.trim().ifBlank { null }
+                    prefs.preferNeuralCloudTts = preferNeuralCloudTts
+                    prefs.cloudTtsEndpoint = cloudTtsEndpoint.trim().ifBlank { null }
+                    prefs.cloudTtsApiKey = cloudTtsApiKey.trim().ifBlank { null }
                     prefs.useFlashLiteFallbackModel = useFallback
                     prefs.voicePreference = voicePref
                     prefs.morningBriefingTime = "%02d:%02d".format(Locale.US, alarmHour24, alarmMinute)

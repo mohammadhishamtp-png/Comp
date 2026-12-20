@@ -76,7 +76,7 @@ class WebDownloadAgent(
         onSpeakUpdate: (String) -> Unit
     ): WebDownloadResult {
         val safeUrl = normalizeUrl(rawUrl)
-            ?: return WebDownloadResult(false, "I need a valid web link to download from, Hisham.")
+            ?: return WebDownloadResult(false, "I need a valid web link to download from.")
 
         if (useTermux) {
             return dispatchTermuxDownload(safeUrl, query, onSpeakUpdate)
@@ -87,12 +87,12 @@ class WebDownloadAgent(
             return enqueueSystemDownload(safeUrl, query, onSpeakUpdate)
         }
 
-        onSpeakUpdate("Scanning that page for your file, Hisham.")
+        onSpeakUpdate("Scanning that page for your file.")
         val links = extractLinksWithOffscreenWebView(safeUrl)
         if (links.isEmpty()) {
             return WebDownloadResult(
                 success = false,
-                message = "I couldn't find downloadable links on that page, Hisham."
+                message = "I couldn't find downloadable links on that page."
             )
         }
 
@@ -115,10 +115,10 @@ class WebDownloadAgent(
         ) ?: 0
 
         val chosenUrl = filtered.getOrNull(pickedIndex)?.second
-            ?: return WebDownloadResult(false, "No matching file link found, Hisham.")
+            ?: return WebDownloadResult(false, "No matching file link found.")
 
         if (!isSafeWebUrl(chosenUrl)) {
-            return WebDownloadResult(false, "Skipped an unsafe link, Hisham.")
+            return WebDownloadResult(false, "Skipped an unsafe link.")
         }
 
         return enqueueSystemDownload(chosenUrl, query, onSpeakUpdate)
@@ -130,7 +130,7 @@ class WebDownloadAgent(
         onSpeakUpdate: (String) -> Unit
     ): WebDownloadResult {
         if (!isSafeWebUrl(url)) {
-            return WebDownloadResult(false, "Only http and https links are allowed, Hisham.")
+            return WebDownloadResult(false, "Only http and https links are allowed.")
         }
         val uri = Uri.parse(url)
         val rawName = uri.lastPathSegment
@@ -139,12 +139,12 @@ class WebDownloadAgent(
             ?: sanitizeFilename(hintName.ifBlank { "kairos_download_${System.currentTimeMillis()}" })
 
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-            ?: return WebDownloadResult(false, "Download manager unavailable, Hisham.")
+            ?: return WebDownloadResult(false, "Download manager unavailable.")
 
         return runCatching {
             val request = DownloadManager.Request(uri).apply {
                 setTitle(rawName)
-                setDescription("Downloaded by Kairos for Hisham")
+                setDescription("Downloaded by Kairos")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(
                     Environment.DIRECTORY_DOWNLOADS,
@@ -155,14 +155,14 @@ class WebDownloadAgent(
             }
             val downloadId = dm.enqueue(request)
             registerCompletionSpeaker(downloadId, onSpeakUpdate)
-            onSpeakUpdate("Downloading that for you, Hisham.")
+            onSpeakUpdate("Downloading that now.")
             WebDownloadResult(
                 success = true,
-                message = "Downloading $rawName for you, Hisham.",
+                message = "Downloading $rawName.",
                 resolvedUrl = url
             )
         }.getOrElse { err ->
-            WebDownloadResult(false, "Download failed to start, Hisham: ${err.message?.take(40)}")
+            WebDownloadResult(false, "Download failed to start: ${err.message?.take(40)}")
         }
     }
 
@@ -179,7 +179,7 @@ class WebDownloadAgent(
                 }
                 runCatching { appContext.unregisterReceiver(this) }
                 mainHandler.post {
-                    onSpeakUpdate("Download complete, Hisham.")
+                    onSpeakUpdate("Download complete.")
                 }
             }
         }
@@ -198,7 +198,7 @@ class WebDownloadAgent(
         onSpeakUpdate: (String) -> Unit
     ): WebDownloadResult {
         if (!isSafeWebUrl(safeUrl)) {
-            return WebDownloadResult(false, "Invalid download URL for Termux, Hisham.")
+            return WebDownloadResult(false, "Invalid download URL for Termux.")
         }
         val escapedUrl = posixSingleQuote(safeUrl)
         val isVideoLike = query.contains("video", true) ||
@@ -222,16 +222,16 @@ class WebDownloadAgent(
 
         return runCatching {
             appContext.startService(intent)
-            onSpeakUpdate("Downloading with Termux for you, Hisham.")
+            onSpeakUpdate("Downloading with Termux.")
             WebDownloadResult(
                 success = true,
-                message = "Started Termux download into ~/storage/downloads/Kairos, Hisham.",
+                message = "Started Termux download into ~/storage/downloads/Kairos.",
                 resolvedUrl = safeUrl
             )
         }.getOrElse {
             WebDownloadResult(
                 success = false,
-                message = "Termux permission or setup needed first, Hisham."
+                message = "Termux permission or setup needed first."
             )
         }
     }
@@ -239,7 +239,7 @@ class WebDownloadAgent(
     suspend fun findLocalFile(filenameQuery: String): WebDownloadResult = withContext(Dispatchers.IO) {
         val needle = filenameQuery.trim()
         if (needle.isEmpty()) {
-            return@withContext WebDownloadResult(false, "Tell me the file name to look for, Hisham.")
+            return@withContext WebDownloadResult(false, "Tell me the file name to look for.")
         }
 
         // First check MediaStore.Downloads (API 29+)
@@ -265,7 +265,7 @@ class WebDownloadAgent(
                         val uri = ContentUris.withAppendedId(collection, id)
                         return@withContext WebDownloadResult(
                             success = true,
-                            message = "Found $name in Downloads, Hisham.",
+                            message = "Found $name in Downloads.",
                             resolvedUrl = uri.toString(),
                             localFilePath = name
                         )
@@ -285,11 +285,11 @@ class WebDownloadAgent(
         return@withContext if (matched != null) {
             WebDownloadResult(
                 success = true,
-                message = "Found ${matched.name} in Downloads/Kairos, Hisham.",
+                message = "Found ${matched.name} in Downloads/Kairos.",
                 localFilePath = matched.absolutePath
             )
         } else {
-            WebDownloadResult(false, "I couldn't find $needle in Downloads, Hisham.")
+            WebDownloadResult(false, "I couldn't find $needle in Downloads.")
         }
     }
 
