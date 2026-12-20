@@ -1,12 +1,16 @@
 package com.adhdcompanion.focus.ui.viewmodel
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.adhdcompanion.focus.data.ai.ActionRouteResult
 import com.adhdcompanion.focus.data.ai.DoubtBackend
 import com.adhdcompanion.focus.data.ai.HybridDoubtEvent
+import com.adhdcompanion.focus.data.ai.JarvisActionType
 import com.adhdcompanion.focus.data.ai.LocalModelInfo
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
 import com.adhdcompanion.focus.model.BlockCategory
 import com.adhdcompanion.focus.model.DoubtSolution
 import com.adhdcompanion.focus.model.EnergyLevel
@@ -33,7 +37,13 @@ data class DoubtSolverUiState(
     val statusNote: String? = null,
     val needsOfflineModel: Boolean = false,
     val actionFeedback: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isVoiceCommandListening: Boolean = false,
+    val isVoiceCommandRouting: Boolean = false,
+    val jarvisAccessibilityEnabled: Boolean = false,
+    val jarvisLastAction: JarvisActionType? = null,
+    val jarvisLastReply: String? = null,
+    val jarvisNeedsAccessibility: Boolean = false
 )
 
 class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
@@ -49,6 +59,112 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
         _uiState.value = _uiState.value.copy(
             localModelInfo = container.localLiteRtEngine.getModelInfo()
         )
+    }
+
+    fun refreshJarvisAccessibilityState(context: Context) {
+        val enabled = JarvisAccessibilityService.isServiceEnabled(context)
+        _uiState.value = _uiState.value.copy(
+            jarvisAccessibilityEnabled = enabled,
+            jarvisNeedsAccessibility = if (enabled) false else _uiState.value.jarvisNeedsAccessibility
+        )
+    }
+
+    fun startVoiceCommand() {
+        if (!container.speechRecognitionManager.isAvailable()) {
+            _uiState.value = _uiState.value.copy(
+                errorMessage = "Speech recognition isn't available on this device."
+            )
+            return
+        }
+        container.speechManager.stop()
+        _uiState.value = _uiState.value.copy(
+            errorMessage = null,
+            jarvisLastReply = null,
+            jarvisLastAction = null,
+            jarvisNeedsAccessibility = false
+        )
+        container.speechRecognitionManager.startListening(
+            onResult = { spokenText ->
+                _uiState.value = _uiState.value.copy(
+                    isVoiceCommandListening = false,
+                    doubtText = spokenText
+                )
+                handleVoiceCommand(spokenText)
+            },
+            onError = { message ->
+                _uiState.value = _uiState.value.copy(
+                    isVoiceCommandListening = false,
+                    errorMessage = message
+                )
+            },
+            onListeningStateChanged = { listening ->
+                _uiState.value = _uiState.value.copy(isVoiceCommandListening = listening)
+            }
+        )
+    }
+
+    fun stopVoiceCommand() {
+        container.speechRecognitionManager.stopListening()
+        _uiState.value = _uiState.value.copy(isVoiceCommandListening = false)
+    }
+
+    private fun handleVoiceCommand(spokenText: String) {
+        activeGenerationJob?.cancel()
+        activeGenerationJob = viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(
+                isVoiceCommandRouting = true,
+                statusMessage = "Routing voice command...",
+                errorMessage = null
+            )
+
+            when (val routeResult = container.actionRouter.route(spokenText)) {
+                is ActionRouteResult.Action -> {
+                    val execResult = container.jarvisActionExecutor.execute(routeResult.command)
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCommandRouting = false,
+                        statusMessage = null,
+                        activeBackend = DoubtBackend.GROQ_GPT_OSS,
+                        jarvisLastAction = execResult.action,
+                        jarvisLastReply = execResult.spokenReply,
+                        jarvisNeedsAccessibility = execResult.needsAccessibilitySettings,
+                        isSpeaking = true
+                    )
+                    // Speak ONLY the short reply field via Android native TTS.
+                    container.speechManager.speakNativeOnly(execResult.spokenReply) {
+                        _uiState.value = _uiState.value.copy(isSpeaking = false)
+                    }
+                }
+
+                is ActionRouteResult.PlainText -> {
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCommandRouting = false,
+                        statusMessage = null,
+                        activeBackend = DoubtBackend.GROQ_GPT_OSS,
+                        streamingText = routeResult.text,
+                        solution = DoubtSolution(
+                            coreIntuition = routeResult.text,
+                            stepByStep = emptyList(),
+                            twoMinuteMicroStep = "Ask another question or tap the mic for a quick command."
+                        ),
+                        jarvisLastAction = null,
+                        jarvisLastReply = null,
+                        isSpeaking = true
+                    )
+                    container.speechManager.speakNativeOnly(routeResult.text) {
+                        _uiState.value = _uiState.value.copy(isSpeaking = false)
+                    }
+                }
+
+                is ActionRouteResult.Unavailable -> {
+                    // Preserve existing Gemini / offline LiteRT-LM fallback path.
+                    _uiState.value = _uiState.value.copy(
+                        isVoiceCommandRouting = false,
+                        statusMessage = null
+                    )
+                    solveDoubt()
+                }
+            }
+        }
     }
 
     fun updateDoubtText(text: String) {

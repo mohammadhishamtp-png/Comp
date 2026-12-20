@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -207,3 +210,19 @@ jobs:
           name: app-aab
           path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
+
+      - name: Publish direct APK to GitHub Releases
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | cut -d'"' -f2)
+          TAG="v${VERSION_NAME:-1.0.6}"
+          cp app/build/outputs/apk/debug/app-debug.apk kairos-android.apk
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" kairos-android.apk --clobber
+          else
+            gh release create "$TAG" kairos-android.apk --title "Kairos $TAG (Android)" --notes "Official Kairos Android APK ($TAG) — 100% free focus timer, Shorts/Reels blocker, YouTube Study Mode, Google Calendar sync, and Live Study Halls."
+          fi
+

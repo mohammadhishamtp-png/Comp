@@ -187,28 +187,41 @@ class HybridDoubtEngine(
             }
         }
 
-        // b) Online + Text-only: Groq GPT-OSS primary -> Gemini Flash-Lite fallback -> Local LiteRT fallback
+        // b) Online + Text-only: Groq GPT-OSS 120B -> 20B fallback -> Gemini Flash-Lite -> Local LiteRT
         var groqFailureNote: String? = null
         val groqKey = prefs.groqApiKey
         if (!groqKey.isNullOrBlank()) {
-            send(HybridDoubtEvent.Status(DoubtBackend.GROQ_GPT_OSS, "Streaming from Groq GPT-OSS..."))
-            try {
-                val fullText = streamGroq(apiKey = groqKey, userPrompt = userPrompt) { accumulated ->
-                    send(HybridDoubtEvent.Delta(DoubtBackend.GROQ_GPT_OSS, accumulated))
+            val groqModels = listOf(GROQ_MODEL, GROQ_FALLBACK_MODEL)
+            for ((index, model) in groqModels.withIndex()) {
+                val statusLabel = if (index == 0) {
+                    "Streaming from Groq GPT-OSS..."
+                } else {
+                    "Switching to lightweight Groq GPT-OSS 20B..."
                 }
-                send(
-                    HybridDoubtEvent.Completed(
-                        backend = DoubtBackend.GROQ_GPT_OSS,
-                        fullText = fullText,
-                        solution = parseDoubtSolution(fullText)
+                send(HybridDoubtEvent.Status(DoubtBackend.GROQ_GPT_OSS, statusLabel))
+                try {
+                    val fullText = streamGroq(
+                        apiKey = groqKey,
+                        model = model,
+                        userPrompt = userPrompt
+                    ) { accumulated ->
+                        send(HybridDoubtEvent.Delta(DoubtBackend.GROQ_GPT_OSS, accumulated))
+                    }
+                    send(
+                        HybridDoubtEvent.Completed(
+                            backend = DoubtBackend.GROQ_GPT_OSS,
+                            fullText = fullText,
+                            solution = parseDoubtSolution(fullText),
+                            note = if (index > 0) "Used lightweight fallback ($model)" else null
+                        )
                     )
-                )
-                return@channelFlow
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Exception) {
-                groqFailureNote = (err as? HttpStatusException)?.let { "Groq HTTP ${it.code}" }
-                    ?: "Groq timed out or failed"
+                    return@channelFlow
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    groqFailureNote = (err as? HttpStatusException)?.let { "Groq ($model) HTTP ${it.code}" }
+                        ?: "Groq ($model) timed out or failed"
+                }
             }
         }
 
@@ -304,11 +317,12 @@ class HybridDoubtEngine(
 
     private suspend fun streamGroq(
         apiKey: String,
+        model: String,
         userPrompt: String,
         onAccumulated: suspend (String) -> Unit
     ): String {
         val payload = mapOf(
-            "model" to GROQ_MODEL,
+            "model" to model,
             "stream" to true,
             "max_tokens" to 1200,
             "temperature" to 0.5,
@@ -607,6 +621,7 @@ class HybridDoubtEngine(
     companion object {
         private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
         private const val GROQ_MODEL = "openai/gpt-oss-120b"
+        private const val GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
         private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
 
         private const val SYSTEM_PROMPT_CONCISE =

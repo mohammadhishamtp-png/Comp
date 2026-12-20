@@ -293,7 +293,7 @@ fun SettingsScreen(
                                 color = OnAmoled
                             )
                             Text(
-                                text = "Deep Focus · Study Shield · v1.0.5",
+                                text = "Deep Focus · Study Shield · v1.0.6",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnAmoledMuted
                             )

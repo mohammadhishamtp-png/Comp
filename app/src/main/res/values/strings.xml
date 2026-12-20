@@ -3,4 +3,6 @@
     <string name="accessibility_service_label">Kairos Focus Shield</string>
     <string name="accessibility_service_description">Detects when a blocked distracting app opens during your scheduled focus lock windows and gently redirects you back to Kairos. Also guards Kairos\'s own lock rules and App Info during active sessions.</string>
     <string name="notification_blocker_label">Kairos Notification Shield</string>
+    <string name="jarvis_accessibility_service_label">Kairos Voice Control</string>
+    <string name="jarvis_accessibility_service_description">Allows Kairos voice commands to lock your screen on request. Never reads or automates payment PIN screens.</string>
 </resources>

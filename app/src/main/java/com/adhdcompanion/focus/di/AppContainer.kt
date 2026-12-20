@@ -7,8 +7,10 @@ import com.adhdcompanion.focus.audio.FocusSoundscapeEngine
 import com.adhdcompanion.focus.blocker.AndroidFocusBlockerController
 import com.adhdcompanion.focus.blocker.FocusBlockerController
 import com.adhdcompanion.focus.blocker.FocusLockManager
+import com.adhdcompanion.focus.data.ai.ActionRouter
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
+import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.data.calendar.GoogleCalendarSyncManager
 import com.adhdcompanion.focus.data.local.AppDatabase
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
@@ -101,5 +103,13 @@ class AppContainer(context: Context) {
 
     val speechRecognitionManager: SpeechRecognitionManager by lazy {
         SpeechRecognitionManager(appContext)
+    }
+
+    val actionRouter: ActionRouter by lazy {
+        ActionRouter(prefs)
+    }
+
+    val jarvisActionExecutor: JarvisActionExecutor by lazy {
+        JarvisActionExecutor(appContext)
     }
 }

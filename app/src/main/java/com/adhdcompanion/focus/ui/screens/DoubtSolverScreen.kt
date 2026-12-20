@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -42,17 +43,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.adhdcompanion.focus.data.ai.DoubtBackend
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
 import com.adhdcompanion.focus.model.EnergyLevel
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.viewmodel.DoubtSolverViewModel
@@ -63,13 +70,31 @@ fun DoubtSolverScreen(container: AppContainer) {
     val viewModel = viewModel<DoubtSolverViewModel>(factory = ViewModelFactories.doubtSolver(container))
     val state by viewModel.uiState.collectAsState()
 
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     LaunchedEffect(Unit) {
         viewModel.refreshLocalModelInfo()
+        viewModel.refreshJarvisAccessibilityState(context)
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshJarvisAccessibilityState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> if (granted) viewModel.startVoiceInput() }
+
+    val voiceCommandPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> if (granted) viewModel.startVoiceCommand() }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -109,7 +134,100 @@ fun DoubtSolverScreen(container: AppContainer) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
+
+        // Lightweight Push-to-Talk Voice Control Loop (native SpeechRecognizer + TTS)
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            if (state.isVoiceCommandListening) {
+                                viewModel.stopVoiceCommand()
+                            } else {
+                                voiceCommandPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        enabled = !state.isVoiceCommandRouting,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("jarvis_ptt_button")
+                    ) {
+                        if (state.isVoiceCommandRouting) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                if (state.isVoiceCommandListening) Icons.Filled.Stop else Icons.Filled.Mic,
+                                contentDescription = if (state.isVoiceCommandListening) "Stop listening" else "Push to talk voice command",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when {
+                                state.isVoiceCommandListening -> "Listening… tap to stop"
+                                state.isVoiceCommandRouting -> "Routing…"
+                                else -> "Voice command (PTT)"
+                            }
+                        )
+                    }
+
+                    if (state.isSpeaking) {
+                        IconButton(
+                            onClick = viewModel::stopSpeaking,
+                            modifier = Modifier.testTag("jarvis_stop_tts_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Stop,
+                                contentDescription = "Stop voice reply",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                state.jarvisLastReply?.let { reply ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = buildString {
+                            state.jarvisLastAction?.let { append("[${it.wireName}] ") }
+                            append(reply)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag("jarvis_last_reply")
+                    )
+                }
+
+                if (!state.jarvisAccessibilityEnabled || state.jarvisNeedsAccessibility) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { JarvisAccessibilityService.openAccessibilitySettings(context) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("jarvis_enable_accessibility_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.AccessibilityNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Enable Kairos Voice Control (lock screen)")
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
 
         Row(verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(

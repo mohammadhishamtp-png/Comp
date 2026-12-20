@@ -6,6 +6,7 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.util.Log
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
@@ -35,6 +36,7 @@ class SpeechManager(
     private var androidTtsReady = false
     private var pendingText: String? = null
     private var pendingOnDone: (() -> Unit)? = null
+    private var pendingUtteranceId: String? = null
     private var mediaPlayer: MediaPlayer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main)
@@ -45,6 +47,26 @@ class SpeechManager(
             if (androidTtsReady) {
                 androidTts?.language = Locale.getDefault()
                 androidTts?.setSpeechRate(0.98f)
+                androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId == pendingUtteranceId) {
+                            val cb = pendingOnDone
+                            pendingOnDone = null
+                            pendingUtteranceId = null
+                            mainHandler.post { cb?.invoke() }
+                        }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == pendingUtteranceId) {
+                            val cb = pendingOnDone
+                            pendingOnDone = null
+                            pendingUtteranceId = null
+                            mainHandler.post { cb?.invoke() }
+                        }
+                    }
+                })
                 val queuedText = pendingText
                 val queuedDone = pendingOnDone
                 pendingText = null
@@ -84,6 +106,18 @@ class SpeechManager(
         }
     }
 
+    /**
+     * Speaks directly using Android's built-in TextToSpeech (zero network/MediaPlayer overhead),
+     * ideal for short Jarvis action confirmations on 4GB RAM tablets.
+     */
+    fun speakNativeOnly(text: String, onDone: (() -> Unit)? = null) {
+        if (text.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        speakWithAndroidTts(text, onDone)
+    }
+
     private fun speakWithAndroidTts(text: String, onDone: (() -> Unit)?) {
         val tts = androidTts
         if (tts == null) {
@@ -95,10 +129,14 @@ class SpeechManager(
             pendingOnDone = onDone
             return
         }
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "briefing_utterance")
-        if (onDone != null) {
-            val estimatedMs = (text.length * 55L).coerceIn(800L, 18000L)
-            mainHandler.postDelayed({ onDone() }, estimatedMs)
+        val utteranceId = "kairos_tts_${System.currentTimeMillis()}"
+        pendingUtteranceId = utteranceId
+        pendingOnDone = onDone
+        val result = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (result == TextToSpeech.ERROR) {
+            pendingUtteranceId = null
+            pendingOnDone = null
+            onDone?.invoke()
         }
     }
 
@@ -181,6 +219,7 @@ class SpeechManager(
     fun stop() {
         pendingText = null
         pendingOnDone = null
+        pendingUtteranceId = null
         mainHandler.removeCallbacksAndMessages(null)
         androidTts?.stop()
         mediaPlayer?.let {
