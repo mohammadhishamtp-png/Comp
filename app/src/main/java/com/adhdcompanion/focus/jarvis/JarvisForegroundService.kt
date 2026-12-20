@@ -35,6 +35,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -47,8 +48,10 @@ import java.util.concurrent.atomic.AtomicLong
  *   user command.)
  * - Uses [IntentFastPath] BEFORE calling the Groq `ActionRouter` LLM.
  * - Isolates every voice turn with [activeTurnId] so stale STT/LLM/TTS callbacks are dropped.
- * - Optional soft capture tick plays strictly through [com.adhdcompanion.focus.tts.CueManager]
- *   (default OFF, never while `AudioRecord` is starting/active or during TTS cooldown).
+ * - Tracks [rearmRunnable] and [ttsRearmWatchdog] so a failed/stalled TTS turn never leaves
+ *   the listening loop stuck or the mic busy.
+ * - Publishes full [SttDiagnostics] to `JarvisAgentBus.debugLine` on EVERY STT outcome
+ *   (accepted, too quiet, too short, hallucination filter, empty transcript, HTTP/AudioRecord error).
  */
 class JarvisForegroundService : Service() {
 
@@ -59,9 +62,13 @@ class JarvisForegroundService : Service() {
     private var whisperJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeCommandJob: Job? = null
+    private var rearmRunnable: Runnable? = null
+    private var ttsRearmWatchdog: Runnable? = null
     private var isServiceActive = false
-    private var isRestartScheduled = false
     private val activeTurnId = AtomicLong(0L)
+
+    @Volatile
+    private var lastSttDiagSummary: String = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -73,6 +80,8 @@ class JarvisForegroundService : Service() {
             activeTurnId.incrementAndGet()
             activeCommandJob?.cancel()
             activeCommandJob = null
+            cancelTtsRearmWatchdog()
+            cancelScheduledRearm()
             cancelActiveListening()
             val container = (application as App).container
             container.speechManager.stopSpeaking()
@@ -143,6 +152,8 @@ class JarvisForegroundService : Service() {
 
     private fun triggerBargeIn() {
         activeTurnId.incrementAndGet()
+        cancelTtsRearmWatchdog()
+        cancelScheduledRearm()
         val container = (application as App).container
         container.speechManager.stopSpeaking()
         JarvisAgentBus.updateState { it.copy(isSpeaking = false, statusText = "Listening…") }
@@ -151,11 +162,10 @@ class JarvisForegroundService : Service() {
 
     private fun startListeningNow(preferFallback: Boolean = false) {
         if (!isServiceActive) return
-        isRestartScheduled = false
+        cancelScheduledRearm()
         cancelActiveListening()
 
         val container = (application as App).container
-        // Optional cue tick strictly gated on default-OFF pref + post-TTS cooldown + mic idle
         container.cueManager.playCaptureTickIfAllowed(
             isAudioRecordStartingOrActive = container.groqWhisperTranscriber.isStartingOrRecording,
             isTtsSpeaking = container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking,
@@ -177,6 +187,7 @@ class JarvisForegroundService : Service() {
                 onSpeechStarted = {
                     if (container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking) {
                         Log.i(TAG, "Barge-in detected during Whisper capture; stopping TTS.")
+                        cancelTtsRearmWatchdog()
                         container.speechManager.stopSpeaking()
                         JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
                     }
@@ -186,33 +197,60 @@ class JarvisForegroundService : Service() {
                 }
             )
 
-            if (!isServiceActive || listenEpoch != activeTurnId.get()) return@launch
+            if (!isServiceActive || listenEpoch != activeTurnId.get()) {
+                Log.d(TAG, "Dropped stale Whisper result (listenEpoch=$listenEpoch active=${activeTurnId.get()} serviceActive=$isServiceActive)")
+                return@launch
+            }
             when (result) {
                 is WhisperResult.Transcript -> {
                     val langLabel = "w:${result.whisperLangHint ?: "auto"}/${result.fallbackLocale}"
-                    Log.i(TAG, "Whisper transcript accepted: \"${result.text}\" ($langLabel)")
-                    handleRecognizedUtterance(result.text, langLabel)
+                    lastSttDiagSummary = result.diagnostics.toDebugSummary()
+                    Log.i(TAG, "Whisper accepted: ${lastSttDiagSummary} ($langLabel)")
+                    handleRecognizedUtterance(result.text, langLabel, lastSttDiagSummary)
                 }
                 is WhisperResult.FilteredHallucination -> {
-                    Log.i(TAG, "Whisper hallucination ignored: \"${result.rawText}\"")
+                    val diagLine = result.diagnostics.toDebugSummary()
+                    lastSttDiagSummary = diagLine
+                    Log.i(TAG, "Whisper hallucination ignored: $diagLine")
+                    JarvisAgentBus.updateState {
+                        it.copy(
+                            lastSttRaw = result.rawText,
+                            lastActionWireName = "stt_rejected",
+                            debugLine = diagLine
+                        )
+                    }
                     scheduleRearm(260L)
                 }
                 is WhisperResult.NoSpeech -> {
-                    Log.d(TAG, "Whisper returned NoSpeech; re-arming.")
+                    val diagLine = result.diagnostics.toDebugSummary()
+                    lastSttDiagSummary = diagLine
+                    Log.d(TAG, "Whisper NoSpeech: $diagLine")
+                    JarvisAgentBus.updateState {
+                        it.copy(
+                            lastSttRaw = result.diagnostics.sttRaw,
+                            lastActionWireName = "stt_no_speech",
+                            debugLine = diagLine
+                        )
+                    }
                     scheduleRearm(180L)
                 }
                 is WhisperResult.Cancelled -> {
-                    Log.d(TAG, "Whisper capture cancelled.")
+                    Log.d(TAG, "Whisper capture cancelled: ${result.diagnostics.toDebugSummary()}")
                 }
                 is WhisperResult.Error -> {
-                    Log.w(TAG, "Whisper error: ${result.reason} -> falling back to SpeechRecognizer")
+                    val diagLine = result.diagnostics.toDebugSummary()
+                    lastSttDiagSummary = diagLine
+                    Log.w(TAG, "Whisper error: ${result.reason} | $diagLine -> falling back to SpeechRecognizer")
                     JarvisAgentBus.updateState {
-                        it.copy(statusText = "STT fallback: ${result.reason.take(40)}")
+                        it.copy(
+                            lastSttRaw = result.diagnostics.sttRaw,
+                            lastActionWireName = "stt_error",
+                            debugLine = diagLine,
+                            statusText = "STT fallback: ${result.reason.take(40)}"
+                        )
                     }
                     if (result.reason.contains("AudioRecord", ignoreCase = true)) {
-                        mainHandler.postDelayed({
-                            if (isServiceActive) startSpeechRecognizerFallback()
-                        }, GENERAL_BACKOFF_MS)
+                        scheduleFallbackRearm(GENERAL_BACKOFF_MS)
                     } else {
                         startSpeechRecognizerFallback()
                     }
@@ -221,9 +259,26 @@ class JarvisForegroundService : Service() {
         }
     }
 
+    private fun scheduleFallbackRearm(delayMs: Long) {
+        if (!isServiceActive) return
+        cancelScheduledRearm()
+        val runnable = Runnable {
+            rearmRunnable = null
+            if (isServiceActive) startSpeechRecognizerFallback()
+        }
+        rearmRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     private fun startSpeechRecognizerFallback() {
         if (!isServiceActive || !SpeechRecognizer.isRecognitionAvailable(this)) {
             Log.w(TAG, "SpeechRecognizer unavailable; backing off ${NO_MATCH_BACKOFF_MS}ms")
+            JarvisAgentBus.updateState {
+                it.copy(
+                    lastActionWireName = "sr_unavailable",
+                    debugLine = "STT raw=\"<empty>\" | engine=SpeechRecognizer | unavailable"
+                )
+            }
             scheduleRearm(NO_MATCH_BACKOFF_MS)
             return
         }
@@ -242,6 +297,7 @@ class JarvisForegroundService : Service() {
 
             override fun onBeginningOfSpeech() {
                 if (container.speechManager.isSpeaking() || JarvisAgentBus.state.value.isSpeaking) {
+                    cancelTtsRearmWatchdog()
                     container.speechManager.stopSpeaking()
                     JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
                 }
@@ -258,6 +314,11 @@ class JarvisForegroundService : Service() {
 
                 Log.i(TAG, "SpeechRecognizer raw transcript=\"$text\" locale=${langSpec.fallbackLocale} confidence=$confidence")
                 if (text.isBlank()) {
+                    val diagLine = "STT raw=\"<empty>\" | engine=sr:${langSpec.fallbackLocale} | empty transcript"
+                    lastSttDiagSummary = diagLine
+                    JarvisAgentBus.updateState {
+                        it.copy(lastSttRaw = "", lastActionWireName = "sr_empty", debugLine = diagLine)
+                    }
                     scheduleRearm(NO_MATCH_BACKOFF_MS)
                     return
                 }
@@ -266,17 +327,39 @@ class JarvisForegroundService : Service() {
                     text.lowercase(Locale.ROOT).contains(kw)
                 }
                 if (confidence < MIN_CONFIDENCE_SCORE && !isCriticalCommand) {
-                    Log.w(TAG, "Dropped low-confidence transcript ($confidence < $MIN_CONFIDENCE_SCORE): \"$text\"")
+                    val diagLine = "STT raw=\"${text.take(60)}\" | engine=sr:${langSpec.fallbackLocale} | conf=$confidence < $MIN_CONFIDENCE_SCORE (low confidence)"
+                    lastSttDiagSummary = diagLine
+                    Log.w(TAG, "Dropped low-confidence transcript: $diagLine")
+                    JarvisAgentBus.updateState {
+                        it.copy(lastSttRaw = text, lastActionWireName = "sr_low_conf", debugLine = diagLine)
+                    }
                     scheduleRearm(NO_MATCH_BACKOFF_MS)
                     return
                 }
-                handleRecognizedUtterance(text, "sr:${langSpec.fallbackLocale}")
+                val diagLine = "STT raw=\"${text.take(60)}\" | engine=sr:${langSpec.fallbackLocale} | conf=$confidence | accepted"
+                lastSttDiagSummary = diagLine
+                handleRecognizedUtterance(text, "sr:${langSpec.fallbackLocale}", diagLine)
             }
 
             override fun onError(error: Int) {
                 JarvisAgentBus.updateState { it.copy(isListening = false) }
                 if (!isServiceActive || listenEpoch != activeTurnId.get()) return
-                Log.w(TAG, "SpeechRecognizer error code=$error")
+                val errLabel = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+                    SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+                    SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+                    else -> "ERROR_$error"
+                }
+                val diagLine = "STT raw=\"<empty>\" | engine=sr:${langSpec.fallbackLocale} | $errLabel"
+                lastSttDiagSummary = diagLine
+                Log.w(TAG, "SpeechRecognizer error: $diagLine")
+                JarvisAgentBus.updateState {
+                    it.copy(lastActionWireName = "sr_error", debugLine = diagLine)
+                }
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRearm(NO_MATCH_BACKOFF_MS)
@@ -300,6 +383,7 @@ class JarvisForegroundService : Service() {
                     ?.firstOrNull()
                     .orEmpty()
                 if (partial.isNotBlank() && JarvisAgentBus.state.value.isSpeaking) {
+                    cancelTtsRearmWatchdog()
                     container.speechManager.stopSpeaking()
                     JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
                 }
@@ -318,11 +402,14 @@ class JarvisForegroundService : Service() {
             .onFailure { scheduleRearm(BUSY_BACKOFF_MS) }
     }
 
-    private fun handleRecognizedUtterance(utterance: String, langLabel: String) {
+    private fun handleRecognizedUtterance(utterance: String, langLabel: String, sttDiagLine: String) {
         val turnId = activeTurnId.incrementAndGet()
         val container = (application as App).container
+        cancelTtsRearmWatchdog()
+        cancelScheduledRearm()
         container.speechManager.stopSpeaking()
         activeCommandJob?.cancel()
+        JarvisAgentBus.updateState { it.copy(isListening = false) }
 
         val low = utterance.lowercase(Locale.ROOT).trim()
         if (STOP_PHRASES.any { low == it || low.startsWith("$it ") }) {
@@ -333,7 +420,7 @@ class JarvisForegroundService : Service() {
                     lastSttRaw = utterance,
                     lastSttLangLabel = langLabel,
                     lastActionWireName = "stop_agent",
-                    debugLine = buildDebugLine(utterance, langLabel, "stop_agent", "Stopped.")
+                    debugLine = buildDebugLine(utterance, langLabel, "stop_agent", "Stopped.", sttDiagLine)
                 )
             }
             speakThenRearm("Stopped.", turnId = turnId, forceLocal = true)
@@ -348,7 +435,7 @@ class JarvisForegroundService : Service() {
                     isRouting = true,
                     lastSttRaw = utterance,
                     lastSttLangLabel = langLabel,
-                    debugLine = buildDebugLine(utterance, langLabel, "routing…", ""),
+                    debugLine = buildDebugLine(utterance, langLabel, "routing…", "", sttDiagLine),
                     statusText = "Thinking…"
                 )
             }
@@ -363,7 +450,7 @@ class JarvisForegroundService : Service() {
                             isRouting = false,
                             lastActionWireName = memResult.tag,
                             lastReply = memResult.spokenReply,
-                            debugLine = buildDebugLine(utterance, langLabel, memResult.tag, safeDebugReply),
+                            debugLine = buildDebugLine(utterance, langLabel, memResult.tag, safeDebugReply, sttDiagLine),
                             statusText = if (memResult.tag == "memory:list") "Memory recalled." else memResult.spokenReply
                         )
                     }
@@ -389,7 +476,7 @@ class JarvisForegroundService : Service() {
                             isRouting = false,
                             lastActionWireName = "fast:stop",
                             lastReply = "Stopped.",
-                            debugLine = buildDebugLine(utterance, langLabel, "fast:stop", "Stopped."),
+                            debugLine = buildDebugLine(utterance, langLabel, "fast:stop", "Stopped.", sttDiagLine),
                             statusText = "Stopped."
                         )
                     }
@@ -415,7 +502,7 @@ class JarvisForegroundService : Service() {
                         lastActionWireName = actionLabel,
                         lastReply = result.spokenReply,
                         needsAccessibility = result.needsAccessibilitySettings,
-                        debugLine = buildDebugLine(utterance, langLabel, actionLabel, result.spokenReply),
+                        debugLine = buildDebugLine(utterance, langLabel, actionLabel, result.spokenReply, sttDiagLine),
                         statusText = result.spokenReply
                     )
                 }
@@ -453,7 +540,7 @@ class JarvisForegroundService : Service() {
                             lastActionWireName = result.action.wireName,
                             lastReply = result.spokenReply,
                             needsAccessibility = result.needsAccessibilitySettings,
-                            debugLine = buildDebugLine(utterance, langLabel, result.action.wireName, result.spokenReply),
+                            debugLine = buildDebugLine(utterance, langLabel, result.action.wireName, result.spokenReply, sttDiagLine),
                             statusText = result.spokenReply
                         )
                     }
@@ -468,7 +555,7 @@ class JarvisForegroundService : Service() {
                             isRouting = false,
                             lastActionWireName = "speak_only",
                             lastReply = route.text,
-                            debugLine = buildDebugLine(utterance, langLabel, "speak_only", route.text),
+                            debugLine = buildDebugLine(utterance, langLabel, "speak_only", route.text, sttDiagLine),
                             statusText = route.text
                         )
                     }
@@ -481,7 +568,7 @@ class JarvisForegroundService : Service() {
                         it.copy(
                             isRouting = false,
                             lastActionWireName = "unavailable",
-                            debugLine = buildDebugLine(utterance, langLabel, "unavailable", msg),
+                            debugLine = buildDebugLine(utterance, langLabel, "unavailable", "${route.reason.take(40)} -> $msg", sttDiagLine),
                             statusText = msg
                         )
                     }
@@ -491,10 +578,25 @@ class JarvisForegroundService : Service() {
         }
     }
 
-    private fun buildDebugLine(sttRaw: String, langLabel: String, action: String, ttsFinal: String): String {
-        val rawShort = sttRaw.replace('\n', ' ').trim().take(48)
+    private fun buildDebugLine(
+        sttRaw: String,
+        langLabel: String,
+        action: String,
+        ttsFinal: String,
+        sttDiagLine: String = lastSttDiagSummary
+    ): String {
+        val diagPart = sttDiagLine.ifBlank {
+            val rawShort = sttRaw.replace('\n', ' ').trim().ifBlank { "<empty>" }.take(48)
+            "STT raw=\"$rawShort\""
+        }
         val ttsShort = ttsFinal.replace('\n', ' ').trim().take(48)
-        return "$rawShort [$langLabel] | $action | $ttsShort"
+        return "$diagPart [$langLabel] | $action | $ttsShort"
+    }
+
+    private fun cancelTtsRearmWatchdog() {
+        val w = ttsRearmWatchdog ?: return
+        ttsRearmWatchdog = null
+        mainHandler.removeCallbacks(w)
     }
 
     private fun speakThenRearm(
@@ -506,6 +608,18 @@ class JarvisForegroundService : Service() {
         if (turnId != activeTurnId.get()) return
         val container = (application as App).container
         val debugTts = if (redactDebugText) "listed" else text
+        val rearmed = AtomicBoolean(false)
+
+        val finishAndRearm = {
+            if (rearmed.compareAndSet(false, true)) {
+                cancelTtsRearmWatchdog()
+                if (turnId == activeTurnId.get()) {
+                    JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
+                    scheduleRearm(POST_TTS_COOLDOWN_MS)
+                }
+            }
+        }
+
         JarvisAgentBus.updateState {
             it.copy(
                 isSpeaking = true,
@@ -518,20 +632,41 @@ class JarvisForegroundService : Service() {
                 )
             )
         }
+
+        // Safety watchdog ensures a failed/silent TTS callback never stalls the listening loop
+        cancelTtsRearmWatchdog()
+        val watchdogMs = (text.trim().length * 100L + 6_000L).coerceIn(7_000L, 28_000L)
+        val watchdog = Runnable {
+            ttsRearmWatchdog = null
+            if (turnId == activeTurnId.get()) {
+                Log.w(TAG, "TTS re-arm watchdog fired after ${watchdogMs}ms — forcing mic re-arm")
+                container.speechManager.stopSpeaking()
+                finishAndRearm()
+            }
+        }
+        ttsRearmWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, watchdogMs)
+
         container.speechManager.speakSmart(text, forceLocal = forceLocal, turnId = turnId) {
-            if (turnId != activeTurnId.get()) return@speakSmart
-            JarvisAgentBus.updateState { it.copy(isSpeaking = false) }
-            scheduleRearm(POST_TTS_COOLDOWN_MS)
+            finishAndRearm()
         }
     }
 
+    private fun cancelScheduledRearm() {
+        val r = rearmRunnable ?: return
+        rearmRunnable = null
+        mainHandler.removeCallbacks(r)
+    }
+
     private fun scheduleRearm(delayMs: Long) {
-        if (!isServiceActive || isRestartScheduled) return
-        isRestartScheduled = true
-        mainHandler.postDelayed({
-            isRestartScheduled = false
+        if (!isServiceActive) return
+        cancelScheduledRearm()
+        val runnable = Runnable {
+            rearmRunnable = null
             if (isServiceActive) startListeningNow()
-        }, delayMs)
+        }
+        rearmRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun cancelActiveListening() {
@@ -560,6 +695,8 @@ class JarvisForegroundService : Service() {
     private fun stopSelfCleanly() {
         isServiceActive = false
         activeTurnId.incrementAndGet()
+        cancelTtsRearmWatchdog()
+        cancelScheduledRearm()
         JarvisAgentBus.requestStop()
         cancelActiveListening()
         JarvisAgentBus.updateState {
@@ -620,6 +757,8 @@ class JarvisForegroundService : Service() {
     override fun onDestroy() {
         isServiceActive = false
         activeTurnId.incrementAndGet()
+        cancelTtsRearmWatchdog()
+        cancelScheduledRearm()
         mainHandler.removeCallbacksAndMessages(null)
         cancelActiveListening()
         activeCommandJob?.cancel()

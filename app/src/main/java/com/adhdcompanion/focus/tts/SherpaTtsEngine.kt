@@ -25,6 +25,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,22 +37,13 @@ import kotlin.coroutines.resume
  *
  * Matches the pinned `k2-fsa/sherpa-onnx` (`v2.0.4`) Kotlin AAR API:
  * - `OfflineTts(assetManager: AssetManager? = null, config: OfflineTtsConfig)`
- *   -> JVM bytecode constructor `(AssetManager, OfflineTtsConfig)`; passing `null`
- *      for `assetManager` loads from filesystem paths in `filesDir/tts_models/`.
- * - `OfflineTtsVitsModelConfig`, `OfflineTtsModelConfig`, `OfflineTtsConfig`
- *   -> Kotlin data classes with default args (no-arg constructor + `var` fields/setters).
- * - Piper/VITS sets `model`, `tokens`, and `dataDir=<model>/espeak-ng-data`.
+ *   -> passing `null` for `assetManager` loads from absolute filesystem paths in `filesDir/tts_models/`.
+ * - Piper/VITS sets `model`, `tokens`, and `dataDir=<filesDir>/tts_models/<model>/espeak-ng-data`.
  *   MMS omits both `lexicon` and `dataDir`.
- * - `generate(text: String, sid: Int, speed: Float): GeneratedAudio`.
- *
- * Guarantees:
- * - Zero hard references to `com.k2fsa.sherpa.onnx.*`; uses [NoOpSherpaTtsBackend]
- *   when `BuildConfig.ENABLE_SHERPA_ONNX` is false or the AAR is absent.
- * - Catches `Throwable` (including `NoSuchMethodError`, `NoClassDefFoundError`,
- *   `UnsatisfiedLinkError`, and unwrapped `InvocationTargetException` causes).
- * - Keeps the FULL error message without truncation and logs it to Logcat.
- * - Isolated `speak()` (used by Settings `Test voice`) never fakes `PASS` when zero
- *   Sherpa-ONNX audio was produced.
+ * - Compares recursive file counts when copying `assets/tts_models/` so partial `espeak-ng-data`
+ *   copies are repaired automatically before `OfflineTts` initializes.
+ * - Logs full path/exists/size/file-count/sampleRate/samples telemetry under logcat tag `KairosTTS`.
+ * - If `generate()` returns 0 samples, retries once with trimmed ASCII-normalized text before failing.
  */
 class SherpaTtsEngine(context: Context) {
 
@@ -61,9 +53,19 @@ class SherpaTtsEngine(context: Context) {
     private val cancelFlag = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     private val assetsCopyAttempted = AtomicBoolean(false)
+    private val copyLock = Any()
 
     @Volatile
     private var lastLoadError: String? = null
+
+    @Volatile
+    private var lastDiagnosticLine: String? = null
+
+    @Volatile
+    private var lastSampleRate: Int? = null
+
+    @Volatile
+    private var lastSampleCount: Int? = null
 
     private val _statusVersion = MutableStateFlow(0)
     val statusVersion: StateFlow<Int> = _statusVersion.asStateFlow()
@@ -75,9 +77,20 @@ class SherpaTtsEngine(context: Context) {
         if (!BuildConfig.ENABLE_SHERPA_ONNX) {
             NoOpSherpaTtsBackend
         } else {
-            ReflectiveSherpaTtsBackend.createOrNoOp { reason ->
-                recordLoadError(reason, null)
-            }
+            ReflectiveSherpaTtsBackend.createOrNoOp(
+                ensureModelFilesComplete = { modelDir ->
+                    ensureBundledModelSyncedBlocking(modelDir.name)
+                },
+                onDiagnostic = { diag, sr, count ->
+                    lastDiagnosticLine = diag
+                    if (sr != null) lastSampleRate = sr
+                    if (count != null) lastSampleCount = count
+                    _statusVersion.value = _statusVersion.value + 1
+                },
+                onError = { reason ->
+                    recordLoadError(reason, null)
+                }
+            )
         }
     }
 
@@ -107,9 +120,9 @@ class SherpaTtsEngine(context: Context) {
         val full = message.trim().ifBlank { cause?.javaClass?.name ?: "Unknown Sherpa-ONNX error" }
         lastLoadError = full
         if (cause != null) {
-            Log.e(TAG, "sonnx load/synthesis error: $full", cause)
+            Log.e(TAG, "sonnx error: $full", cause)
         } else {
-            Log.e(TAG, "sonnx load/synthesis error: $full")
+            Log.e(TAG, "sonnx error: $full")
         }
         _statusVersion.value = _statusVersion.value + 1
     }
@@ -122,8 +135,9 @@ class SherpaTtsEngine(context: Context) {
     }
 
     /**
-     * Copies bundled `assets/tts_models/` into `filesDir/tts_models/` off the main thread,
-     * skipping any file already present with the exact same byte size.
+     * Copies bundled `assets/tts_models/` into `filesDir/tts_models/` off the main thread.
+     * Compares recursive file counts (not only sizes) so skipped or partial `espeak-ng-data`
+     * folders are repaired cleanly.
      */
     fun ensureBundledModelsCopiedAsync(onComplete: (() -> Unit)? = null) {
         if (!assetsCopyAttempted.compareAndSet(false, true)) {
@@ -132,12 +146,50 @@ class SherpaTtsEngine(context: Context) {
         }
         scope.launch(Dispatchers.IO) {
             try {
-                copyAssetDirRecursive(MODELS_DIR_NAME, modelsDir)
+                synchronized(copyLock) {
+                    copyAssetDirRecursive(MODELS_DIR_NAME, modelsDir)
+                }
+                logInstalledBundles("after-async-copy")
             } catch (t: Throwable) {
                 Log.w(TAG, "Asset copy from assets/$MODELS_DIR_NAME skipped/failed: ${formatThrowable(t)}", t)
             }
             _statusVersion.value = _statusVersion.value + 1
             mainHandler.post { onComplete?.invoke() }
+        }
+    }
+
+    private fun ensureBundledModelSyncedBlocking(modelDirName: String) {
+        synchronized(copyLock) {
+            val assetSubPath = "$MODELS_DIR_NAME/$modelDirName"
+            val targetSubDir = File(modelsDir, modelDirName)
+            val assetCount = countAssetFilesRecursive(assetSubPath)
+            val localCount = countFilesRecursive(targetSubDir)
+            if (assetCount <= 0) {
+                Log.d(TAG, "No bundled asset entries under assets/$assetSubPath (localFiles=$localCount)")
+                return
+            }
+            val assetEspeakCount = countAssetFilesRecursive("$assetSubPath/espeak-ng-data")
+            val localEspeakDir = File(targetSubDir, "espeak-ng-data")
+            val localEspeakCount = countFilesRecursive(localEspeakDir)
+            Log.i(
+                TAG,
+                "Asset sync check model=$modelDirName assetFiles=$assetCount localFiles=$localCount " +
+                    "espeakAssetFiles=$assetEspeakCount espeakLocalFiles=$localEspeakCount"
+            )
+            if (localCount < assetCount || (assetEspeakCount > 0 && localEspeakCount < assetEspeakCount)) {
+                Log.w(
+                    TAG,
+                    "Detected missing/partial copy for $modelDirName — repairing from assets/$assetSubPath"
+                )
+                copyAssetDirRecursive(assetSubPath, targetSubDir)
+                val repairedCount = countFilesRecursive(targetSubDir)
+                val repairedEspeak = countFilesRecursive(localEspeakDir)
+                Log.i(
+                    TAG,
+                    "Repaired $modelDirName: localFiles=$repairedCount/$assetCount " +
+                        "espeakLocalFiles=$repairedEspeak/$assetEspeakCount"
+                )
+            }
         }
     }
 
@@ -151,39 +203,74 @@ class SherpaTtsEngine(context: Context) {
             val subEntries = appContext.assets.list(childAsset).orEmpty()
             val outFile = File(targetDir, entry)
             if (subEntries.isNotEmpty()) {
+                val assetSubCount = countAssetFilesRecursive(childAsset)
+                val localSubCount = countFilesRecursive(outFile)
+                if (outFile.isDirectory && assetSubCount > 0 && localSubCount >= assetSubCount) {
+                    // Verify no zero-byte files exist inside before skipping
+                    val hasEmpty = outFile.walkTopDown().any { it.isFile && it.length() <= 0L }
+                    if (!hasEmpty) continue
+                }
                 copyAssetDirRecursive(childAsset, outFile)
             } else {
-                val assetSize = runCatching {
-                    appContext.assets.openFd(childAsset).use { it.length }
-                }.getOrDefault(-1L)
-                if (outFile.exists() && outFile.length() > 0L &&
-                    (assetSize > 0L && outFile.length() == assetSize)
-                ) {
-                    continue
-                }
-                if (assetSize <= 0L && outFile.exists() && outFile.length() > 0L) {
-                    val exactMatch = runCatching {
-                        appContext.assets.open(childAsset).use { stream ->
-                            var total = 0L
-                            val buf = ByteArray(8192)
-                            while (true) {
-                                val r = stream.read(buf)
-                                if (r <= 0) break
-                                total += r
-                                if (total > outFile.length()) return@use false
-                            }
-                            total == outFile.length()
-                        }
-                    }.getOrDefault(false)
-                    if (exactMatch) continue
-                }
+                val shouldCopy = !outFile.exists() || outFile.length() <= 0L || !assetMatchesLocalFile(childAsset, outFile)
+                if (!shouldCopy) continue
+                outFile.parentFile?.mkdirs()
+                val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
                 appContext.assets.open(childAsset).use { input ->
-                    FileOutputStream(outFile).use { output ->
+                    FileOutputStream(tmpFile).use { output ->
                         input.copyTo(output)
                     }
                 }
-                Log.i(TAG, "Copied bundled sonnx asset: ${outFile.name} (${outFile.length()} bytes)")
+                if (outFile.exists()) outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                Log.d(TAG, "Copied asset $childAsset -> ${outFile.absolutePath} (${outFile.length()} bytes)")
             }
+        }
+    }
+
+    private fun assetMatchesLocalFile(assetPath: String, localFile: File): Boolean {
+        val fdLen = runCatching {
+            appContext.assets.openFd(assetPath).use { it.length }
+        }.getOrDefault(-1L)
+        if (fdLen > 0L) {
+            return localFile.length() == fdLen
+        }
+        // Compressed asset: openFd throws; compare streamed byte count safely
+        return runCatching {
+            appContext.assets.open(assetPath).use { stream ->
+                var total = 0L
+                val buf = ByteArray(8192)
+                while (true) {
+                    val r = stream.read(buf)
+                    if (r <= 0) break
+                    total += r
+                    if (total > localFile.length()) return@use false
+                }
+                total == localFile.length()
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun countAssetFilesRecursive(assetPath: String): Int {
+        val entries = runCatching { appContext.assets.list(assetPath).orEmpty() }.getOrDefault(emptyArray())
+        if (entries.isEmpty()) return 0
+        var total = 0
+        for (entry in entries) {
+            val child = "$assetPath/$entry"
+            val sub = runCatching { appContext.assets.list(child).orEmpty() }.getOrDefault(emptyArray())
+            total += if (sub.isNotEmpty()) countAssetFilesRecursive(child) else 1
+        }
+        return total
+    }
+
+    private fun logInstalledBundles(stage: String) {
+        val en = findModelBundle(isMalayalam = false, requireEspeakFiles = false)
+        val ml = findModelBundle(isMalayalam = true, requireEspeakFiles = false)
+        listOfNotNull(en, ml).forEach { b ->
+            Log.i(TAG, "[$stage] bundle=${b.displayName} ${describeBundlePaths(b)}")
         }
     }
 
@@ -201,7 +288,7 @@ class SherpaTtsEngine(context: Context) {
 
     fun isReadyForLanguage(preferMalayalam: Boolean): Boolean {
         if (!isRuntimeLibraryPresent()) return false
-        return findModelBundle(preferMalayalam) != null
+        return findModelBundle(preferMalayalam, requireEspeakFiles = true) != null
     }
 
     fun hasAnyReadyModel(): Boolean = isReadyForLanguage(false) || isReadyForLanguage(true)
@@ -210,14 +297,26 @@ class SherpaTtsEngine(context: Context) {
         val compiled = BuildConfig.ENABLE_SHERPA_ONNX
         val runtimeLinked = if (compiled) backend.isRuntimeLinked else false
         val models = listInstalledModels()
-        val enBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = false) else null
-        val mlBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = true) else null
+        val enBundleAny = if (compiled && runtimeLinked) findModelBundle(isMalayalam = false, requireEspeakFiles = false) else null
+        val enBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = false, requireEspeakFiles = true) else null
+        val mlBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = true, requireEspeakFiles = true) else null
         val err = lastLoadError
+        val pathDiag = lastDiagnosticLine ?: enBundleAny?.let { buildPathStatusSuffix(it) }
+            ?: mlBundle?.let { buildPathStatusSuffix(it) }
+        val genDiag = if (lastSampleRate != null || lastSampleCount != null) {
+            "sr=${lastSampleRate ?: "?"} samples=${lastSampleCount ?: "?"}"
+        } else {
+            null
+        }
+        val extraDiag = listOfNotNull(pathDiag, genDiag).joinToString(" | ").takeIf { it.isNotBlank() }
+
+        val enMissingEspeak = enBundleAny != null && enBundle == null && !enBundleAny.isMmsModel
 
         val enLine = when {
             !compiled -> "not compiled (ENABLE_SHERPA_ONNX=false)"
             !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
-            models.isEmpty() || (enBundle == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
+            models.isEmpty() || (enBundleAny == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
+            enMissingEspeak -> "espeak-ng-data empty/missing for ${enBundleAny!!.displayName}"
             err != null -> "load failed: $err"
             enBundle != null -> "EN ready: ${enBundle.displayName}"
             else -> "EN: using Android TTS"
@@ -229,15 +328,22 @@ class SherpaTtsEngine(context: Context) {
             else -> "ML: using Android TTS"
         }
 
-        val summary = when {
+        val baseSummary = when {
             !compiled -> "not compiled (ENABLE_SHERPA_ONNX=false)"
             !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
-            models.isEmpty() || (enBundle == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
+            models.isEmpty() || (enBundleAny == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
+            enMissingEspeak -> "espeak-ng-data empty/missing for ${enBundleAny!!.displayName}"
             err != null -> "load failed: $err"
             else -> listOfNotNull(
                 enBundle?.let { "EN ready: ${it.displayName}" },
                 if (mlBundle != null) "ML ready: ${mlBundle.displayName}" else "ML: using Android TTS"
             ).joinToString(" | ")
+        }
+
+        val fullSummary = if (extraDiag != null && compiled && runtimeLinked) {
+            "$baseSummary\n$extraDiag"
+        } else {
+            baseSummary
         }
 
         return SonnxStatus(
@@ -248,11 +354,11 @@ class SherpaTtsEngine(context: Context) {
             mlModelName = mlBundle?.displayName,
             hasUsableBundle = enBundle != null || mlBundle != null,
             hasMalayalamModel = mlBundle != null,
-            hasError = err != null || (compiled && !runtimeLinked),
+            hasError = err != null || enMissingEspeak || (compiled && !runtimeLinked),
             readyModelName = enBundle?.displayName ?: mlBundle?.displayName,
             enStatusLine = enLine,
             mlStatusLine = mlLine,
-            summary = summary
+            summary = fullSummary
         )
     }
 
@@ -273,14 +379,15 @@ class SherpaTtsEngine(context: Context) {
             mainHandler.post { onDone?.invoke() }
             return
         }
-        val firstBundle = findModelBundle(preferMalayalam)
-        if (!isRuntimeLibraryPresent() || firstBundle == null) {
+        val bundleAny = findModelBundle(preferMalayalam, requireEspeakFiles = false)
+        if (!isRuntimeLibraryPresent() || bundleAny == null) {
             val reason = when {
                 !BuildConfig.ENABLE_SHERPA_ONNX -> "not compiled (ENABLE_SHERPA_ONNX=false)"
                 !backend.isRuntimeLinked -> "load failed: ${lastLoadError ?: "sherpa-onnx AAR missing"}"
                 preferMalayalam -> "ML: using Android TTS"
                 else -> "compiled, 0 models in filesDir/tts_models/"
             }
+            Log.w(TAG, "speak() unavailable: $reason")
             mainHandler.post { onUnavailable(reason) }
             return
         }
@@ -288,6 +395,7 @@ class SherpaTtsEngine(context: Context) {
         speakSegmentsInternal(
             segments = segments,
             allowSegmentFallback = false,
+            onAudioStarted = null,
             onAndroidFallbackSegment = { _, onSegmentDone -> onSegmentDone() },
             onFailedBeforeAudio = { reason -> mainHandler.post { onUnavailable(reason) } },
             onDone = { mainHandler.post { onDone?.invoke() } }
@@ -295,21 +403,20 @@ class SherpaTtsEngine(context: Context) {
     }
 
     /**
-     * Speaks ordered bilingual [segments] gaplessly:
-     * - Pre-generates segment `i+1` on a background thread while segment `i` plays on one
-     *   streaming `AudioTrack` (linearly resampled if sample rates differ).
-     * - Any segment lacking a local `sonnx` model or failing synthesis delegates ONLY that
-     *   segment to [onAndroidFallbackSegment] so zero text is ever dropped.
+     * Speaks ordered bilingual [segments] gaplessly.
+     * [onAudioStarted] fires right when playback starts (used by `TtsManager` to cancel its 3s watchdog).
      */
     fun speakSegments(
         segments: List<BilingualTextSplitter.ScriptSegment>,
         onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
+        onAudioStarted: (() -> Unit)? = null,
         onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
         onDone: (() -> Unit)? = null
     ) {
         speakSegmentsInternal(
             segments = segments,
             allowSegmentFallback = true,
+            onAudioStarted = onAudioStarted,
             onAndroidFallbackSegment = onAndroidFallbackSegment,
             onFailedBeforeAudio = onFailedBeforeAudio,
             onDone = onDone
@@ -319,6 +426,7 @@ class SherpaTtsEngine(context: Context) {
     private fun speakSegmentsInternal(
         segments: List<BilingualTextSplitter.ScriptSegment>,
         allowSegmentFallback: Boolean,
+        onAudioStarted: (() -> Unit)?,
         onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
         onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
         onDone: (() -> Unit)? = null
@@ -337,7 +445,15 @@ class SherpaTtsEngine(context: Context) {
             var trackSampleRate = 0
             var anyAudioPlayed = false
             var anySonnxAudioPlayed = false
+            var startedNotified = false
             val keepOnlyOne = isLowFreeRam()
+
+            fun notifyStartedOnce() {
+                if (!startedNotified) {
+                    startedNotified = true
+                    onAudioStarted?.invoke()
+                }
+            }
 
             try {
                 var prefetchedIdx = -1
@@ -347,15 +463,22 @@ class SherpaTtsEngine(context: Context) {
                 for (idx in segments.indices) {
                     if (cancelFlag.get() || myGen != generation.get()) return@launch
                     val seg = segments[idx]
-                    val bundle = if (isRuntimeLibraryPresent()) findModelBundle(seg.isMalayalam) else null
+                    val bundle = if (isRuntimeLibraryPresent()) {
+                        findModelBundle(seg.isMalayalam, requireEspeakFiles = false)
+                    } else null
 
                     if (bundle == null) {
                         if (!allowSegmentFallback) {
                             onFailedBeforeAudio?.invoke(lastLoadError ?: "No compatible sonnx model found")
                             return@launch
                         }
-                        drainAndReleaseTrack(track)?.let { track = null; trackSampleRate = 0 }
+                        if (track != null) {
+                            drainAndReleaseTrack(track)
+                            track = null
+                            trackSampleRate = 0
+                        }
                         if (cancelFlag.get() || myGen != generation.get()) return@launch
+                        notifyStartedOnce()
                         anyAudioPlayed = true
                         awaitFallbackSegment(seg, onAndroidFallbackSegment)
                         continue
@@ -382,10 +505,17 @@ class SherpaTtsEngine(context: Context) {
 
                     if (audio == null) {
                         if (!allowSegmentFallback) {
-                            onFailedBeforeAudio?.invoke(lastLoadError ?: "sonnx synthesis produced no audio")
+                            val detail = lastLoadError
+                                ?: "sonnx synthesis produced no audio | ${describeBundlePaths(bundle)}"
+                            onFailedBeforeAudio?.invoke(detail)
                             return@launch
                         }
-                        drainAndReleaseTrack(track)?.let { track = null; trackSampleRate = 0 }
+                        if (track != null) {
+                            drainAndReleaseTrack(track)
+                            track = null
+                            trackSampleRate = 0
+                        }
+                        notifyStartedOnce()
                         anyAudioPlayed = true
                         awaitFallbackSegment(seg, onAndroidFallbackSegment)
                         continue
@@ -411,6 +541,7 @@ class SherpaTtsEngine(context: Context) {
                         return@launch
                     }
 
+                    notifyStartedOnce()
                     anyAudioPlayed = true
                     anySonnxAudioPlayed = true
                     val ok = withContext(Dispatchers.IO) {
@@ -433,7 +564,7 @@ class SherpaTtsEngine(context: Context) {
                 if (!cancelFlag.get() && myGen == generation.get()) {
                     val succeeded = if (allowSegmentFallback) anyAudioPlayed else anySonnxAudioPlayed
                     if (!succeeded) {
-                        onFailedBeforeAudio?.invoke(lastLoadError ?: "no audio produced")
+                        onFailedBeforeAudio?.invoke(lastLoadError ?: "sonnx synthesis produced no audio")
                     } else {
                         onDone?.invoke()
                     }
@@ -458,12 +589,11 @@ class SherpaTtsEngine(context: Context) {
         }
     }
 
-    private fun drainAndReleaseTrack(track: AudioTrack?): Unit? {
-        if (track == null) return null
+    private fun drainAndReleaseTrack(track: AudioTrack?) {
+        if (track == null) return
         runCatching { track.stop() }
         runCatching { track.release() }
         if (activeAudioTrack === track) activeAudioTrack = null
-        return Unit
     }
 
     private fun startPrefetchIfPossible(
@@ -475,17 +605,24 @@ class SherpaTtsEngine(context: Context) {
         null
     } else {
         val seg = segments[idx]
-        val bundle = findModelBundle(seg.isMalayalam)
+        val bundle = findModelBundle(seg.isMalayalam, requireEspeakFiles = false)
         if (bundle == null) {
             null
         } else {
             scope.async(Dispatchers.IO) {
                 if (cancelFlag.get() || myGen != generation.get()) return@async null
                 try {
+                    // Ensure complete asset extraction (especially espeak-ng-data) before first load
+                    ensureBundledModelSyncedBlocking(bundle.modelDir.name)
+                    val resolvedDataDir = if (bundle.isMmsModel) {
+                        null
+                    } else {
+                        File(bundle.modelDir, ESPEAK_DIR_NAME)
+                    }
                     backend.synthesize(
                         modelFile = bundle.modelFile,
                         tokensFile = bundle.tokensFile,
-                        dataDir = if (bundle.isMmsModel) null else bundle.dataDir,
+                        dataDir = resolvedDataDir,
                         isMmsModel = bundle.isMmsModel,
                         text = seg.text,
                         keepOnlyOneLoaded = keepOnlyOne,
@@ -493,7 +630,7 @@ class SherpaTtsEngine(context: Context) {
                     )
                 } catch (t: Throwable) {
                     val root = unwrapThrowable(t)
-                    val detail = formatThrowable(root)
+                    val detail = "${formatThrowable(root)} | ${describeBundlePaths(bundle)}"
                     recordLoadError(detail, root)
                     null
                 }
@@ -537,7 +674,7 @@ class SherpaTtsEngine(context: Context) {
         }
     }
 
-    private fun findModelBundle(isMalayalam: Boolean): ModelBundle? {
+    private fun findModelBundle(isMalayalam: Boolean, requireEspeakFiles: Boolean): ModelBundle? {
         val models = listInstalledModels()
         if (models.isEmpty()) return null
 
@@ -548,10 +685,15 @@ class SherpaTtsEngine(context: Context) {
             val dirName = dir.name.ifBlank { onnx.nameWithoutExtension }
             val lower = "${dir.absolutePath}/${onnx.name}".lowercase(Locale.US)
             val isMms = lower.contains("vits-mms") || lower.contains("_mms_") || lower.contains("-mms-")
-            val dataDir = if (isMms) null else File(dir, "espeak-ng-data").takeIf { it.isDirectory }
+            // Always resolve espeak-ng-data strictly under filesDir/tts_models/<model>/, never assets
+            val dataDir = if (isMms) null else File(dir, ESPEAK_DIR_NAME)
+            if (requireEspeakFiles && dataDir != null && countFilesRecursive(dataDir) <= 0) {
+                return@mapNotNull null
+            }
             val isMl = isMalayalamModelPath(lower)
             ModelBundle(
                 displayName = dirName,
+                modelDir = dir,
                 modelFile = onnx,
                 tokensFile = tokens,
                 dataDir = dataDir,
@@ -653,6 +795,7 @@ class SherpaTtsEngine(context: Context) {
 
     private data class ModelBundle(
         val displayName: String,
+        val modelDir: File,
         val modelFile: File,
         val tokensFile: File,
         val dataDir: File?,
@@ -661,9 +804,52 @@ class SherpaTtsEngine(context: Context) {
     )
 
     companion object {
-        internal const val TAG = "SherpaTtsEngine"
+        internal const val TAG = "KairosTTS"
         private const val MODELS_DIR_NAME = "tts_models"
+        internal const val ESPEAK_DIR_NAME = "espeak-ng-data"
         private const val LOW_RAM_THRESHOLD_BYTES = 900L * 1024L * 1024L
+
+        internal fun countFilesRecursive(dir: File?): Int {
+            if (dir == null || !dir.isDirectory) return 0
+            return runCatching {
+                dir.walkTopDown().count { it.isFile }
+            }.getOrDefault(0)
+        }
+
+        internal fun buildPathStatusSuffix(modelFile: File, tokensFile: File, dataDir: File?, isMmsModel: Boolean): String {
+            val m = "modelPath=${modelFile.absolutePath}(exists=${modelFile.exists()},size=${modelFile.length()})"
+            val t = "tokensPath=${tokensFile.absolutePath}(exists=${tokensFile.exists()},size=${tokensFile.length()})"
+            val d = if (isMmsModel) {
+                "dataDir=<none/mms>"
+            } else {
+                val files = countFilesRecursive(dataDir)
+                val path = dataDir?.absolutePath ?: "<null>"
+                "dataDir=$path(exists=${dataDir?.exists() == true},files=$files)"
+            }
+            return "$m | $t | $d"
+        }
+
+        private fun buildPathStatusSuffix(bundle: ModelBundle): String {
+            return buildPathStatusSuffix(bundle.modelFile, bundle.tokensFile, bundle.dataDir, bundle.isMmsModel)
+        }
+
+        private fun describeBundlePaths(bundle: ModelBundle): String = buildPathStatusSuffix(bundle)
+
+        internal fun normalizeToAscii(raw: String): String {
+            val nfd = Normalizer.normalize(raw.trim(), Normalizer.Form.NFD)
+            return nfd
+                .replace(Regex("\\p{M}+"), "")
+                .replace('\u2018', '\'')
+                .replace('\u2019', '\'')
+                .replace('\u201C', '"')
+                .replace('\u201D', '"')
+                .replace('\u2013', '-')
+                .replace('\u2014', '-')
+                .replace('\u2026', '.')
+                .replace(Regex("[^\\x20-\\x7E]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
 
         internal fun unwrapThrowable(t: Throwable): Throwable {
             var cur = t
@@ -684,19 +870,15 @@ class SherpaTtsEngine(context: Context) {
 /**
  * Reflective backend used ONLY when `BuildConfig.ENABLE_SHERPA_ONNX == true` and
  * `app/libs/sherpa-onnx*.aar` is packaged in the APK. Zero hard imports of Sherpa classes.
- *
- * Matches the pinned `k2-fsa/sherpa-onnx` (`v2.0.4`) Kotlin API:
- * - `OfflineTts(assetManager: AssetManager? = null, config: OfflineTtsConfig)`
- * - `OfflineTtsVitsModelConfig(...)`
- * - `OfflineTtsModelConfig(...)`
- * - `OfflineTtsConfig(...)`
- * - `OfflineTts.generate(text: String, sid: Int = 0, speed: Float = 1.0f): GeneratedAudio`
  */
 private class ReflectiveSherpaTtsBackend(
     private val ttsCls: Class<*>,
     private val ttsConfigCls: Class<*>,
     private val modelConfigCls: Class<*>,
-    private val vitsConfigCls: Class<*>
+    private val vitsConfigCls: Class<*>,
+    private val ensureModelFilesComplete: (File) -> Unit,
+    private val onDiagnostic: (diagnosticLine: String, sampleRate: Int?, sampleCount: Int?) -> Unit,
+    private val onError: (String) -> Unit
 ) : SherpaTtsBackend {
 
     override val isRuntimeLinked: Boolean = true
@@ -723,6 +905,27 @@ private class ReflectiveSherpaTtsBackend(
         val key = modelFile.absolutePath
         if (isCancelled()) return null
 
+        modelFile.parentFile?.let { ensureModelFilesComplete(it) }
+        val resolvedDataDir = if (isMmsModel) null else dataDir?.absoluteFile
+        val espeakCount = SherpaTtsEngine.countFilesRecursive(resolvedDataDir)
+        val pathSummary = SherpaTtsEngine.buildPathStatusSuffix(modelFile, tokensFile, resolvedDataDir, isMmsModel)
+
+        Log.i(SherpaTtsEngine.TAG, "sonnx synthesize start | textLen=${text.length} | $pathSummary")
+        onDiagnostic(pathSummary, null, null)
+
+        if (!modelFile.exists() || modelFile.length() <= 0L) {
+            onError("sonnx model file missing/empty | $pathSummary")
+            return null
+        }
+        if (!tokensFile.exists() || tokensFile.length() <= 0L) {
+            onError("sonnx tokens.txt missing/empty | $pathSummary")
+            return null
+        }
+        if (!isMmsModel && (resolvedDataDir == null || !resolvedDataDir.isDirectory || espeakCount <= 0)) {
+            onError("sonnx espeak-ng-data missing/empty (files=$espeakCount) | $pathSummary")
+            return null
+        }
+
         val tts = synchronized(instanceLock) {
             if (keepOnlyOneLoaded && !cachedInstances.containsKey(key) && cachedInstances.isNotEmpty()) {
                 val keysToDrop = cachedInstances.keys.toList()
@@ -732,7 +935,7 @@ private class ReflectiveSherpaTtsBackend(
                     }
                 }
             }
-            cachedInstances[key] ?: buildOfflineTts(modelFile, tokensFile, dataDir, isMmsModel).also {
+            cachedInstances[key] ?: buildOfflineTts(modelFile, tokensFile, resolvedDataDir, isMmsModel).also {
                 cachedInstances[key] = it
             }
         }
@@ -746,16 +949,63 @@ private class ReflectiveSherpaTtsBackend(
                 Int::class.javaPrimitiveType,
                 Float::class.javaPrimitiveType
             )
-            val audioObj = genMethod.invoke(tts, text, 0, 1.0f) ?: return null
+
+            // Attempt 1: original text
+            val attempt1 = invokeGenerate(genMethod, tts, text, "attempt1")
             if (isCancelled()) return null
-            val samples = readFieldOrGetter(audioObj, "samples", "getSamples") as? FloatArray ?: return null
-            val sampleRate = (readFieldOrGetter(audioObj, "sampleRate", "getSampleRate") as? Int) ?: 22050
-            if (samples.isEmpty()) return null
-            SherpaSynthesizedAudio(samples, sampleRate)
+            if (attempt1 != null && attempt1.samples.isNotEmpty()) {
+                onDiagnostic(pathSummary, attempt1.sampleRate, attempt1.samples.size)
+                return attempt1
+            }
+
+            // Attempt 2: trimmed + ASCII-normalized retry
+            val normalized = SherpaTtsEngine.normalizeToAscii(text)
+            if (normalized.isNotBlank()) {
+                Log.w(
+                    SherpaTtsEngine.TAG,
+                    "sonnx attempt1 returned 0 samples; retrying ASCII-normalized text=\"$normalized\""
+                )
+                val attempt2 = invokeGenerate(genMethod, tts, normalized, "attempt2-ascii")
+                if (isCancelled()) return null
+                if (attempt2 != null && attempt2.samples.isNotEmpty()) {
+                    onDiagnostic(pathSummary, attempt2.sampleRate, attempt2.samples.size)
+                    return attempt2
+                }
+                val sr = attempt2?.sampleRate ?: attempt1?.sampleRate ?: 0
+                val count = attempt2?.samples?.size ?: 0
+                onDiagnostic(pathSummary, sr, count)
+                onError("sonnx synthesis produced no audio (0 samples after ASCII retry, sr=$sr) | $pathSummary")
+                return null
+            }
+
+            val sr = attempt1?.sampleRate ?: 0
+            onDiagnostic(pathSummary, sr, 0)
+            onError("sonnx synthesis produced no audio (0 samples, sr=$sr, empty ASCII retry) | $pathSummary")
+            null
         } finally {
             if (activeTtsInstance === tts) activeTtsInstance = null
             if (activeThread === Thread.currentThread()) activeThread = null
         }
+    }
+
+    private fun invokeGenerate(
+        genMethod: java.lang.reflect.Method,
+        tts: Any,
+        inputText: String,
+        label: String
+    ): SherpaSynthesizedAudio? {
+        val audioObj = genMethod.invoke(tts, inputText, 0, 1.0f)
+        if (audioObj == null) {
+            Log.w(SherpaTtsEngine.TAG, "sonnx generate($label) returned null for len=${inputText.length}")
+            return null
+        }
+        val samples = readFieldOrGetter(audioObj, "samples", "getSamples") as? FloatArray ?: FloatArray(0)
+        val sampleRate = (readFieldOrGetter(audioObj, "sampleRate", "getSampleRate") as? Int) ?: 22050
+        Log.i(
+            SherpaTtsEngine.TAG,
+            "sonnx generate($label) sampleRate=$sampleRate samples=${samples.size} textLen=${inputText.length}"
+        )
+        return SherpaSynthesizedAudio(samples, sampleRate)
     }
 
     private fun buildOfflineTts(
@@ -767,7 +1017,7 @@ private class ReflectiveSherpaTtsBackend(
         val vitsConfig = vitsConfigCls.getDeclaredConstructor().newInstance()
         setFieldOrSetter(vitsConfig, "model", modelFile.absolutePath)
         setFieldOrSetter(vitsConfig, "tokens", tokensFile.absolutePath)
-        // Piper/VITS sets espeak-ng-data directory; MMS models omit both lexicon and dataDir.
+        // Piper/VITS requires absolute filesystem path to espeak-ng-data under filesDir/tts_models/<model>/
         if (!isMmsModel && dataDir != null && dataDir.isDirectory) {
             setFieldOrSetter(vitsConfig, "dataDir", dataDir.absolutePath)
         }
@@ -775,26 +1025,31 @@ private class ReflectiveSherpaTtsBackend(
         val modelConfig = modelConfigCls.getDeclaredConstructor().newInstance()
         setFieldOrSetter(modelConfig, "vits", vitsConfig)
         setFieldOrSetter(modelConfig, "numThreads", 2)
-        setFieldOrSetter(modelConfig, "debug", false)
+        setFieldOrSetter(modelConfig, "debug", true)
         setFieldOrSetter(modelConfig, "provider", "cpu")
 
         val ttsConfig = ttsConfigCls.getDeclaredConstructor().newInstance()
         setFieldOrSetter(ttsConfig, "model", modelConfig)
 
+        Log.i(
+            SherpaTtsEngine.TAG,
+            "Initializing OfflineTts | model=${modelFile.absolutePath} | tokens=${tokensFile.absolutePath} | " +
+                "dataDir=${if (isMmsModel) "<none/mms>" else dataDir?.absolutePath.orEmpty()}"
+        )
         return instantiateOfflineTts(ttsConfig)
     }
 
     /**
      * Pinned `k2-fsa/sherpa-onnx` Kotlin API (`v2.0.4`) exposes:
      *   `public OfflineTts(android.content.res.AssetManager assetManager, OfflineTtsConfig config)`
-     * Passing `null` for `assetManager` triggers `newFromFile(config)`.
+     * Passing `null` for `assetManager` triggers filesystem loading via `newFromFile(config)`.
      */
     private fun instantiateOfflineTts(ttsConfig: Any): Any {
         val ctors = ttsCls.constructors
         val availableDesc = ctors.joinToString("; ") { c ->
             c.parameterTypes.joinToString(", ", prefix = "(", postfix = ")") { it.name }
         }
-        Log.d(SherpaTtsEngine.TAG, "OfflineTts constructors in linked AAR: $availableDesc")
+        Log.i(SherpaTtsEngine.TAG, "OfflineTts constructors in linked AAR: $availableDesc")
 
         val assetMgrCtor = try {
             ttsCls.getConstructor(AssetManager::class.java, ttsConfigCls)
@@ -875,13 +1130,25 @@ private class ReflectiveSherpaTtsBackend(
     }
 
     companion object {
-        fun createOrNoOp(onError: (String) -> Unit): SherpaTtsBackend {
+        fun createOrNoOp(
+            ensureModelFilesComplete: (File) -> Unit,
+            onDiagnostic: (diagnosticLine: String, sampleRate: Int?, sampleCount: Int?) -> Unit,
+            onError: (String) -> Unit
+        ): SherpaTtsBackend {
             return try {
                 val ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts")
                 val ttsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
                 val modelConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
                 val vitsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig")
-                ReflectiveSherpaTtsBackend(ttsCls, ttsConfigCls, modelConfigCls, vitsConfigCls)
+                ReflectiveSherpaTtsBackend(
+                    ttsCls = ttsCls,
+                    ttsConfigCls = ttsConfigCls,
+                    modelConfigCls = modelConfigCls,
+                    vitsConfigCls = vitsConfigCls,
+                    ensureModelFilesComplete = ensureModelFilesComplete,
+                    onDiagnostic = onDiagnostic,
+                    onError = onError
+                )
             } catch (t: Throwable) {
                 val detail = SherpaTtsEngine.formatThrowable(t)
                 Log.e(SherpaTtsEngine.TAG, "Failed linking Sherpa-ONNX classes: $detail", t)
