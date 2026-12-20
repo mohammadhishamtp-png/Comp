@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -66,6 +67,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -200,7 +202,10 @@ fun SettingsScreen(
     var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
     var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
     var cloudTtsKeyVisible by remember { mutableStateOf(false) }
+    val sonnxStatusVersion by container.ttsManager.sherpaTtsEngine.statusVersion.collectAsState()
     var sonnxStatus by remember { mutableStateOf(container.ttsManager.sherpaTtsEngine.getStatus()) }
+    var lastSonnxSummary by remember { mutableStateOf(sonnxStatus.summary) }
+    var isSonnxTestInFlight by remember { mutableStateOf(false) }
     var voiceTestResults by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var showFallbackPinDialog by remember { mutableStateOf(false) }
     var fallbackPinInput by remember { mutableStateOf("") }
@@ -219,12 +224,30 @@ fun SettingsScreen(
     }
     var jarvisA11yEnabled by remember { mutableStateOf(JarvisAccessibilityService.isServiceEnabled(context)) }
 
+    fun syncSonnxStatus(clearTestResultOnChange: Boolean) {
+        val updated = container.ttsManager.sherpaTtsEngine.getStatus()
+        if (updated.summary != lastSonnxSummary) {
+            lastSonnxSummary = updated.summary
+            if (clearTestResultOnChange) {
+                voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SONNX
+            }
+        }
+        sonnxStatus = updated
+        if (updated.hasError) {
+            Log.e("SettingsScreen", "sonnx status error: ${updated.summary}")
+        }
+    }
+
+    LaunchedEffect(sonnxStatusVersion) {
+        syncSonnxStatus(clearTestResultOnChange = !isSonnxTestInFlight)
+    }
+
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 jarvisA11yEnabled = JarvisAccessibilityService.isServiceEnabled(context)
                 deviceAdminActive = container.securityGateManager.isDeviceAdminActive()
-                sonnxStatus = container.ttsManager.sherpaTtsEngine.getStatus()
+                syncSonnxStatus(clearTestResultOnChange = true)
                 faceStatusText = when {
                     !container.faceAuthManager.isModelAvailable() ->
                         "Missing app/src/main/assets/mobilefacenet.tflite — rebuild via GitHub Actions."
@@ -1193,6 +1216,7 @@ fun SettingsScreen(
                                 onClick = {
                                     ttsEngineMode = mode
                                     prefs.ttsEngineMode = mode
+                                    voiceTestResults = emptyMap()
                                 },
                                 label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 modifier = Modifier
@@ -1215,6 +1239,7 @@ fun SettingsScreen(
                                 onClick = {
                                     ttsEngineMode = mode
                                     prefs.ttsEngineMode = mode
+                                    voiceTestResults = emptyMap()
                                 },
                                 label = { Text(chipLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 modifier = Modifier
@@ -1225,10 +1250,17 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "sonnx: ${sonnxStatus.summary}",
+                        text = "sonnx: ${sonnxStatus.summary}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (sonnxStatus.compiled && sonnxStatus.hasUsableBundle) FocusEmerald else FocusCyan,
-                        modifier = Modifier.testTag("sonnx_status_text")
+                        softWrap = true,
+                        color = when {
+                            sonnxStatus.hasError -> FocusCoral
+                            sonnxStatus.compiled && sonnxStatus.hasUsableBundle -> FocusEmerald
+                            else -> FocusCyan
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sonnx_status_text")
                     )
 
                     Spacer(Modifier.height(10.dp))
@@ -1246,7 +1278,7 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .padding(vertical = 3.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.Top
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(
@@ -1258,8 +1290,9 @@ fun SettingsScreen(
                                 )
                                 if (!resultText.isNullOrBlank()) {
                                     Text(
-                                        resultText,
+                                        text = resultText,
                                         style = MaterialTheme.typography.labelSmall,
+                                        softWrap = true,
                                         color = if (resultText.startsWith("PASS")) FocusEmerald else FocusCoral
                                     )
                                 }
@@ -1267,6 +1300,9 @@ fun SettingsScreen(
                             Spacer(Modifier.width(8.dp))
                             OutlinedButton(
                                 onClick = {
+                                    if (engineMode == SecurePrefsManager.TTS_ENGINE_SONNX) {
+                                        isSonnxTestInFlight = true
+                                    }
                                     voiceTestResults = voiceTestResults + (engineMode to "Testing…")
                                     container.ttsManager.testEngine(
                                         engineMode = engineMode,
@@ -1275,6 +1311,10 @@ fun SettingsScreen(
                                         },
                                         onResult = { passed, detail ->
                                             val formatted = if (passed) detail else if (detail.startsWith("FAIL")) detail else "FAIL: $detail"
+                                            if (engineMode == SecurePrefsManager.TTS_ENGINE_SONNX) {
+                                                syncSonnxStatus(clearTestResultOnChange = false)
+                                                isSonnxTestInFlight = false
+                                            }
                                             voiceTestResults = voiceTestResults + (engineMode to formatted)
                                         }
                                     )
@@ -1312,6 +1352,9 @@ fun SettingsScreen(
                             onCheckedChange = { enabled ->
                                 preferNeuralCloudTts = enabled
                                 prefs.preferNeuralCloudTts = enabled
+                                voiceTestResults = voiceTestResults -
+                                    SecurePrefsManager.TTS_ENGINE_CUSTOM_HTTP -
+                                    SecurePrefsManager.TTS_ENGINE_SPEECHIFY
                             },
                             modifier = Modifier.testTag("neural_cloud_tts_switch")
                         )
@@ -1323,6 +1366,7 @@ fun SettingsScreen(
                         onValueChange = {
                             cloudTtsEndpoint = it
                             prefs.cloudTtsEndpoint = it.trim().ifBlank { null }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_CUSTOM_HTTP
                         },
                         label = { Text("Custom HTTP TTS endpoint URL") },
                         placeholder = { Text("Optional — leave empty if unused") },
@@ -1337,6 +1381,7 @@ fun SettingsScreen(
                         onValueChange = {
                             cloudTtsApiKey = it
                             prefs.cloudTtsApiKey = it.trim().ifBlank { null }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_CUSTOM_HTTP
                         },
                         label = { Text("Custom HTTP TTS API key") },
                         singleLine = true,
@@ -1382,6 +1427,7 @@ fun SettingsScreen(
                             onCheckedChange = { enabled ->
                                 speechifyEnabled = enabled
                                 prefs.speechifyEnabled = enabled
+                                voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
                             },
                             modifier = Modifier.testTag("speechify_enabled_switch")
                         )
@@ -1392,6 +1438,7 @@ fun SettingsScreen(
                         onValueChange = {
                             speechifyEndpoint = it
                             prefs.speechifyEndpoint = it.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
                         },
                         label = { Text("Speechify endpoint URL") },
                         placeholder = { Text(SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT) },
@@ -1406,6 +1453,7 @@ fun SettingsScreen(
                         onValueChange = {
                             speechifyApiKey = it
                             prefs.speechifyApiKey = it.trim().ifBlank { null }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
                         },
                         label = { Text("Speechify API key") },
                         singleLine = true,
@@ -1428,6 +1476,7 @@ fun SettingsScreen(
                         onValueChange = {
                             speechifyVoiceId = it
                             prefs.speechifyVoiceId = it.trim().ifBlank { null }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
                         },
                         label = { Text("Speechify Voice ID (required)") },
                         placeholder = { Text("Required for Speechify API calls") },

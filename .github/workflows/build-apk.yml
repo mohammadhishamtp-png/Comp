@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # Pinned sherpa-onnx release tag whose Kotlin API uses OfflineTts(AssetManager?, OfflineTtsConfig)
+  SHERPA_ONNX_TAG: v2.0.4
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -143,12 +147,26 @@ jobs:
           set -euo pipefail
           mkdir -p app/libs app/src/main/assets/tts_models
 
-          # (a) Auto-discover & download Sherpa-ONNX Android AAR if missing (no secrets/vars required)
+          # (a) Download pinned sherpa-onnx AAR tag (never "latest"; no secrets/vars required)
           if ! find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c | grep -q .; then
-            echo "No sherpa-onnx*.aar in app/libs — auto-discovering from k2-fsa/sherpa-onnx releases..."
-            AAR_INFO=$(python3 - <<'PY'
+            PINNED_TAG="${SHERPA_ONNX_TAG}"
+            PINNED_VER="${PINNED_TAG#v}"
+            DIRECT_AAR_NAME="sherpa-onnx-${PINNED_VER}.aar"
+            DIRECT_AAR_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/${PINNED_TAG}/${DIRECT_AAR_NAME}"
+            echo "Downloading pinned Sherpa-ONNX AAR from tag ${PINNED_TAG}: ${DIRECT_AAR_NAME}"
+            if curl -fL --retry 3 -o "app/libs/${DIRECT_AAR_NAME}" "${DIRECT_AAR_URL}"; then
+              if [ ! -s "app/libs/${DIRECT_AAR_NAME}" ]; then
+                rm -f "app/libs/${DIRECT_AAR_NAME}"
+                echo "::error::Downloaded app/libs/${DIRECT_AAR_NAME} is empty."
+                exit 1
+              fi
+            else
+              rm -f "app/libs/${DIRECT_AAR_NAME}"
+              echo "Direct URL ${DIRECT_AAR_URL} not found; resolving asset inside pinned tag ${PINNED_TAG}..."
+              AAR_INFO=$(python3 - <<'PY'
           import json, os, re, sys, urllib.request
 
+          tag = os.environ["SHERPA_ONNX_TAG"].strip()
           token = os.environ.get("GH_TOKEN", "")
           headers = {
               "Accept": "application/vnd.github+json",
@@ -157,50 +175,40 @@ jobs:
           if token:
               headers["Authorization"] = f"Bearer {token}"
 
-          def fetch_json(url):
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+          url = f"https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/{tag}"
+          req = urllib.request.Request(url, headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
 
-          def find_aar(release):
-              for asset in release.get("assets", []):
-                  name = asset.get("name", "")
-                  if re.match(r"^sherpa-onnx-.*\.aar$", name, re.IGNORECASE):
-                      return name, asset.get("browser_download_url", "")
-              return None
+          assets = release.get("assets", [])
+          preferred = None
+          fallback = None
+          for asset in assets:
+              name = asset.get("name", "")
+              if re.match(r"^sherpa-onnx-.*\.aar$", name, re.IGNORECASE):
+                  dl = asset.get("browser_download_url", "")
+                  if dl and "rknn" not in name.lower() and "static" not in name.lower():
+                      preferred = (name, dl)
+                      break
+                  if dl and fallback is None:
+                      fallback = (name, dl)
 
-          candidates = []
-          try:
-              latest = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest")
-              candidates.append(latest)
-          except Exception as exc:
-              print(f"Warning: /releases/latest lookup failed: {exc}", file=sys.stderr)
-
-          try:
-              recent = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=10")
-              if isinstance(recent, list):
-                  candidates.extend(recent)
-          except Exception as exc:
-              print(f"Warning: /releases?per_page=10 lookup failed: {exc}", file=sys.stderr)
-
-          for rel in candidates:
-              found = find_aar(rel)
-              if found and found[1]:
-                  print(f"{found[0]}\t{found[1]}")
-                  sys.exit(0)
-
-          print("::error::No sherpa-onnx-*.aar asset found in k2-fsa/sherpa-onnx latest/recent releases.", file=sys.stderr)
-          sys.exit(1)
+          chosen = preferred or fallback
+          if not chosen:
+              print(f"::error::No sherpa-onnx-*.aar asset found in pinned tag {tag}.", file=sys.stderr)
+              sys.exit(1)
+          print(f"{chosen[0]}\t{chosen[1]}")
           PY
-            )
-            AAR_NAME=$(printf '%s' "${AAR_INFO}" | cut -f1)
-            AAR_URL=$(printf '%s' "${AAR_INFO}" | cut -f2)
-            echo "Downloading Sherpa-ONNX AAR: ${AAR_NAME}"
-            curl -fL --retry 3 -o "app/libs/${AAR_NAME}" "${AAR_URL}"
-            if [ ! -s "app/libs/${AAR_NAME}" ]; then
-              rm -f "app/libs/${AAR_NAME}"
-              echo "::error::Downloaded app/libs/${AAR_NAME} is empty."
-              exit 1
+              )
+              AAR_NAME=$(printf '%s' "${AAR_INFO}" | cut -f1)
+              AAR_URL=$(printf '%s' "${AAR_INFO}" | cut -f2)
+              echo "Downloading pinned tag asset: ${AAR_NAME}"
+              curl -fL --retry 3 -o "app/libs/${AAR_NAME}" "${AAR_URL}"
+              if [ ! -s "app/libs/${AAR_NAME}" ]; then
+                rm -f "app/libs/${AAR_NAME}"
+                echo "::error::Downloaded app/libs/${AAR_NAME} is empty."
+                exit 1
+              fi
             fi
           fi
 
@@ -353,6 +361,16 @@ jobs:
           echo "=== app/src/main/assets/tts_models contents ==="
           du -sh app/src/main/assets/tts_models/* || true
           find app/src/main/assets/tts_models -maxdepth 2 -ls
+
+      - name: Inspect Sherpa-ONNX AAR constructor signatures (javap)
+        run: |
+          set -euo pipefail
+          unzip -p app/libs/sherpa-onnx*.aar classes.jar > /tmp/classes.jar
+          javap -cp /tmp/classes.jar \
+            com.k2fsa.sherpa.onnx.OfflineTts \
+            com.k2fsa.sherpa.onnx.OfflineTtsConfig \
+            com.k2fsa.sherpa.onnx.OfflineTtsModelConfig \
+            com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 
       - name: Build debug APK
         run: |

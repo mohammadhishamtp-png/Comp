@@ -2,6 +2,7 @@ package com.adhdcompanion.focus.tts
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.res.AssetManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -15,11 +16,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.reflect.InvocationTargetException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,19 +34,24 @@ import kotlin.coroutines.resume
 /**
  * Offline Sherpa-ONNX (`sonnx`) TTS engine isolated behind [SherpaTtsBackend].
  *
+ * Matches the pinned `k2-fsa/sherpa-onnx` (`v2.0.4`) Kotlin AAR API:
+ * - `OfflineTts(assetManager: AssetManager? = null, config: OfflineTtsConfig)`
+ *   -> JVM bytecode constructor `(AssetManager, OfflineTtsConfig)`; passing `null`
+ *      for `assetManager` loads from filesystem paths in `filesDir/tts_models/`.
+ * - `OfflineTtsVitsModelConfig`, `OfflineTtsModelConfig`, `OfflineTtsConfig`
+ *   -> Kotlin data classes with default args (no-arg constructor + `var` fields/setters).
+ * - Piper/VITS sets `model`, `tokens`, and `dataDir=<model>/espeak-ng-data`.
+ *   MMS omits both `lexicon` and `dataDir`.
+ * - `generate(text: String, sid: Int, speed: Float): GeneratedAudio`.
+ *
  * Guarantees:
- * - Zero hard references to `com.k2fsa.sherpa.onnx.*`; falls back to [NoOpSherpaTtsBackend]
+ * - Zero hard references to `com.k2fsa.sherpa.onnx.*`; uses [NoOpSherpaTtsBackend]
  *   when `BuildConfig.ENABLE_SHERPA_ONNX` is false or the AAR is absent.
- * - First run copies `assets/tts_models/` into `filesDir/tts_models/` off the main thread,
- *   skipping files that already exist with the exact same byte size.
- * - Piper/VITS config passes `model`, `tokens`, and `dataDir=<model>/espeak-ng-data`.
- *   MMS config passes `model` and `tokens` ONLY (no `lexicon`, no `dataDir`).
- * - Low free RAM keeps at most one `OfflineTts` model instance loaded at a time.
- * - Bilingual gapless playback pre-generates segment `i+1` while segment `i` plays on one
- *   streaming `AudioTrack` under one `turnId`, delegating missing-language segments to
- *   Android TTS (`en-IN` / `ml-IN`) without dropping any segment.
- * - Reports exact status lines required by Settings.
- * - [stopSpeaking] cancels immediately mid-sentence across all segments, threads, and `AudioTrack`.
+ * - Catches `Throwable` (including `NoSuchMethodError`, `NoClassDefFoundError`,
+ *   `UnsatisfiedLinkError`, and unwrapped `InvocationTargetException` causes).
+ * - Keeps the FULL error message without truncation and logs it to Logcat.
+ * - Isolated `speak()` (used by Settings `Test voice`) never fakes `PASS` when zero
+ *   Sherpa-ONNX audio was produced.
  */
 class SherpaTtsEngine(context: Context) {
 
@@ -55,6 +65,9 @@ class SherpaTtsEngine(context: Context) {
     @Volatile
     private var lastLoadError: String? = null
 
+    private val _statusVersion = MutableStateFlow(0)
+    val statusVersion: StateFlow<Int> = _statusVersion.asStateFlow()
+
     private var activeJob: Job? = null
     private var activeAudioTrack: AudioTrack? = null
 
@@ -63,7 +76,7 @@ class SherpaTtsEngine(context: Context) {
             NoOpSherpaTtsBackend
         } else {
             ReflectiveSherpaTtsBackend.createOrNoOp { reason ->
-                lastLoadError = reason.take(64)
+                recordLoadError(reason, null)
             }
         }
     }
@@ -79,6 +92,7 @@ class SherpaTtsEngine(context: Context) {
         val mlModelName: String?,
         val hasUsableBundle: Boolean,
         val hasMalayalamModel: Boolean,
+        val hasError: Boolean,
         val readyModelName: String?,
         val enStatusLine: String,
         val mlStatusLine: String,
@@ -87,6 +101,24 @@ class SherpaTtsEngine(context: Context) {
 
     init {
         ensureBundledModelsCopiedAsync()
+    }
+
+    private fun recordLoadError(message: String, cause: Throwable?) {
+        val full = message.trim().ifBlank { cause?.javaClass?.name ?: "Unknown Sherpa-ONNX error" }
+        lastLoadError = full
+        if (cause != null) {
+            Log.e(TAG, "sonnx load/synthesis error: $full", cause)
+        } else {
+            Log.e(TAG, "sonnx load/synthesis error: $full")
+        }
+        _statusVersion.value = _statusVersion.value + 1
+    }
+
+    private fun clearLoadError() {
+        if (lastLoadError != null) {
+            lastLoadError = null
+            _statusVersion.value = _statusVersion.value + 1
+        }
     }
 
     /**
@@ -99,11 +131,12 @@ class SherpaTtsEngine(context: Context) {
             return
         }
         scope.launch(Dispatchers.IO) {
-            runCatching {
+            try {
                 copyAssetDirRecursive(MODELS_DIR_NAME, modelsDir)
-            }.onFailure { err ->
-                Log.w(TAG, "Asset copy from assets/$MODELS_DIR_NAME skipped/failed: ${err.message}")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Asset copy from assets/$MODELS_DIR_NAME skipped/failed: ${formatThrowable(t)}", t)
             }
+            _statusVersion.value = _statusVersion.value + 1
             mainHandler.post { onComplete?.invoke() }
         }
     }
@@ -129,7 +162,6 @@ class SherpaTtsEngine(context: Context) {
                     continue
                 }
                 if (assetSize <= 0L && outFile.exists() && outFile.length() > 0L) {
-                    // Fallback check via stream length only when asset is compressed
                     val exactMatch = runCatching {
                         appContext.assets.open(childAsset).use { stream ->
                             var total = 0L
@@ -180,12 +212,13 @@ class SherpaTtsEngine(context: Context) {
         val models = listInstalledModels()
         val enBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = false) else null
         val mlBundle = if (compiled && runtimeLinked) findModelBundle(isMalayalam = true) else null
+        val err = lastLoadError
 
         val enLine = when {
             !compiled -> "not compiled (ENABLE_SHERPA_ONNX=false)"
-            !runtimeLinked -> "load failed: ${lastLoadError ?: "sherpa-onnx AAR missing"}"
+            !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
             models.isEmpty() || (enBundle == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
-            lastLoadError != null && enBundle == null -> "load failed: ${lastLoadError!!.take(60)}"
+            err != null -> "load failed: $err"
             enBundle != null -> "EN ready: ${enBundle.displayName}"
             else -> "EN: using Android TTS"
         }
@@ -198,9 +231,9 @@ class SherpaTtsEngine(context: Context) {
 
         val summary = when {
             !compiled -> "not compiled (ENABLE_SHERPA_ONNX=false)"
-            !runtimeLinked -> "load failed: ${lastLoadError ?: "sherpa-onnx AAR missing"}"
+            !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
             models.isEmpty() || (enBundle == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
-            lastLoadError != null -> "load failed: ${lastLoadError!!.take(60)}"
+            err != null -> "load failed: $err"
             else -> listOfNotNull(
                 enBundle?.let { "EN ready: ${it.displayName}" },
                 if (mlBundle != null) "ML ready: ${mlBundle.displayName}" else "ML: using Android TTS"
@@ -215,6 +248,7 @@ class SherpaTtsEngine(context: Context) {
             mlModelName = mlBundle?.displayName,
             hasUsableBundle = enBundle != null || mlBundle != null,
             hasMalayalamModel = mlBundle != null,
+            hasError = err != null || (compiled && !runtimeLinked),
             readyModelName = enBundle?.displayName ?: mlBundle?.displayName,
             enStatusLine = enLine,
             mlStatusLine = mlLine,
@@ -225,7 +259,8 @@ class SherpaTtsEngine(context: Context) {
     fun statusSummary(): String = getStatus().summary
 
     /**
-     * Speaks a single utterance via [speakSegments] for backwards compatibility.
+     * Isolated single-engine speech used by Settings `Test voice`.
+     * Never falls back and never reports success unless real `sonnx` PCM audio was played.
      */
     fun speak(
         text: String,
@@ -242,7 +277,7 @@ class SherpaTtsEngine(context: Context) {
         if (!isRuntimeLibraryPresent() || firstBundle == null) {
             val reason = when {
                 !BuildConfig.ENABLE_SHERPA_ONNX -> "not compiled (ENABLE_SHERPA_ONNX=false)"
-                !backend.isRuntimeLinked -> "load failed: ${lastLoadError ?: "AAR missing"}"
+                !backend.isRuntimeLinked -> "load failed: ${lastLoadError ?: "sherpa-onnx AAR missing"}"
                 preferMalayalam -> "ML: using Android TTS"
                 else -> "compiled, 0 models in filesDir/tts_models/"
             }
@@ -250,24 +285,40 @@ class SherpaTtsEngine(context: Context) {
             return
         }
 
-        speakSegments(
+        speakSegmentsInternal(
             segments = segments,
+            allowSegmentFallback = false,
             onAndroidFallbackSegment = { _, onSegmentDone -> onSegmentDone() },
-            onFailedBeforeAudio = onUnavailable,
-            onDone = onDone
+            onFailedBeforeAudio = { reason -> mainHandler.post { onUnavailable(reason) } },
+            onDone = { mainHandler.post { onDone?.invoke() } }
         )
     }
 
     /**
      * Speaks ordered bilingual [segments] gaplessly:
-     * - Pre-generates the next `sonnx` segment on a background thread while the current plays.
-     * - Uses ONE streaming `AudioTrack` for the entire utterance (resampling linearly if needed).
-     * - Any segment lacking a local `sonnx` model delegates ONLY that segment to
-     *   [onAndroidFallbackSegment] so zero text is ever dropped.
-     * - Respects low-RAM devices by keeping only ONE model loaded when free memory is tight.
+     * - Pre-generates segment `i+1` on a background thread while segment `i` plays on one
+     *   streaming `AudioTrack` (linearly resampled if sample rates differ).
+     * - Any segment lacking a local `sonnx` model or failing synthesis delegates ONLY that
+     *   segment to [onAndroidFallbackSegment] so zero text is ever dropped.
      */
     fun speakSegments(
         segments: List<BilingualTextSplitter.ScriptSegment>,
+        onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
+        onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
+        onDone: (() -> Unit)? = null
+    ) {
+        speakSegmentsInternal(
+            segments = segments,
+            allowSegmentFallback = true,
+            onAndroidFallbackSegment = onAndroidFallbackSegment,
+            onFailedBeforeAudio = onFailedBeforeAudio,
+            onDone = onDone
+        )
+    }
+
+    private fun speakSegmentsInternal(
+        segments: List<BilingualTextSplitter.ScriptSegment>,
+        allowSegmentFallback: Boolean,
         onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
         onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
         onDone: (() -> Unit)? = null
@@ -285,10 +336,10 @@ class SherpaTtsEngine(context: Context) {
             var track: AudioTrack? = null
             var trackSampleRate = 0
             var anyAudioPlayed = false
+            var anySonnxAudioPlayed = false
             val keepOnlyOne = isLowFreeRam()
 
             try {
-                // Kick off synthesis for segment 0 immediately if sonnx has a matching model
                 var prefetchedIdx = -1
                 var prefetchedDeferred = startPrefetchIfPossible(0, segments, myGen, keepOnlyOne)
                 if (prefetchedDeferred != null) prefetchedIdx = 0
@@ -299,21 +350,17 @@ class SherpaTtsEngine(context: Context) {
                     val bundle = if (isRuntimeLibraryPresent()) findModelBundle(seg.isMalayalam) else null
 
                     if (bundle == null) {
-                        // Drain any active AudioTrack buffer before handing off to Android TTS
-                        track?.let {
-                            runCatching { it.stop() }
-                            runCatching { it.release() }
-                            if (activeAudioTrack === track) activeAudioTrack = null
-                            track = null
-                            trackSampleRate = 0
+                        if (!allowSegmentFallback) {
+                            onFailedBeforeAudio?.invoke(lastLoadError ?: "No compatible sonnx model found")
+                            return@launch
                         }
+                        drainAndReleaseTrack(track)?.let { track = null; trackSampleRate = 0 }
                         if (cancelFlag.get() || myGen != generation.get()) return@launch
                         anyAudioPlayed = true
                         awaitFallbackSegment(seg, onAndroidFallbackSegment)
                         continue
                     }
 
-                    // Get current synthesized audio (either prefetched or generate now)
                     val currentDeferred = if (prefetchedIdx == idx && prefetchedDeferred != null) {
                         prefetchedDeferred
                     } else {
@@ -322,7 +369,6 @@ class SherpaTtsEngine(context: Context) {
                     prefetchedDeferred = null
                     prefetchedIdx = -1
 
-                    // Start pre-generating segment idx+1 on background thread while idx plays!
                     if (idx + 1 < segments.size && !cancelFlag.get() && myGen == generation.get()) {
                         val nextDef = startPrefetchIfPossible(idx + 1, segments, myGen, keepOnlyOne)
                         if (nextDef != null) {
@@ -335,20 +381,17 @@ class SherpaTtsEngine(context: Context) {
                     if (cancelFlag.get() || myGen != generation.get()) return@launch
 
                     if (audio == null) {
-                        // Fallback ONLY this segment to Android TTS — never drop a segment!
-                        track?.let {
-                            runCatching { it.stop() }
-                            runCatching { it.release() }
-                            if (activeAudioTrack === track) activeAudioTrack = null
-                            track = null
-                            trackSampleRate = 0
+                        if (!allowSegmentFallback) {
+                            onFailedBeforeAudio?.invoke(lastLoadError ?: "sonnx synthesis produced no audio")
+                            return@launch
                         }
+                        drainAndReleaseTrack(track)?.let { track = null; trackSampleRate = 0 }
                         anyAudioPlayed = true
                         awaitFallbackSegment(seg, onAndroidFallbackSegment)
                         continue
                     }
 
-                    lastLoadError = null
+                    clearLoadError()
                     val targetRate = if (trackSampleRate > 0) trackSampleRate else audio.sampleRate
                     val samplesToWrite = if (audio.sampleRate != targetRate) {
                         resampleLinear(audio.samples, audio.sampleRate, targetRate)
@@ -364,11 +407,12 @@ class SherpaTtsEngine(context: Context) {
                     }
                     val activeTrack = track
                     if (activeTrack == null) {
-                        onFailedBeforeAudio?.invoke("AudioTrack init failed")
+                        onFailedBeforeAudio?.invoke("AudioTrack initialization failed")
                         return@launch
                     }
 
                     anyAudioPlayed = true
+                    anySonnxAudioPlayed = true
                     val ok = withContext(Dispatchers.IO) {
                         writeFloatPcmStreaming(activeTrack, samplesToWrite, myGen)
                     }
@@ -377,7 +421,6 @@ class SherpaTtsEngine(context: Context) {
                     }
                 }
 
-                // Wait briefly for trailing queued samples on the single AudioTrack to finish playing
                 track?.let { tr ->
                     withContext(Dispatchers.IO) {
                         runCatching {
@@ -388,11 +431,20 @@ class SherpaTtsEngine(context: Context) {
                 }
 
                 if (!cancelFlag.get() && myGen == generation.get()) {
-                    if (!anyAudioPlayed) {
+                    val succeeded = if (allowSegmentFallback) anyAudioPlayed else anySonnxAudioPlayed
+                    if (!succeeded) {
                         onFailedBeforeAudio?.invoke(lastLoadError ?: "no audio produced")
                     } else {
                         onDone?.invoke()
                     }
+                }
+            } catch (t: Throwable) {
+                val root = unwrapThrowable(t)
+                if (root is kotlinx.coroutines.CancellationException) throw root
+                val detail = formatThrowable(root)
+                recordLoadError(detail, root)
+                if (!cancelFlag.get() && myGen == generation.get()) {
+                    onFailedBeforeAudio?.invoke(detail)
                 }
             } finally {
                 track?.let { tr ->
@@ -404,6 +456,14 @@ class SherpaTtsEngine(context: Context) {
                 }
             }
         }
+    }
+
+    private fun drainAndReleaseTrack(track: AudioTrack?): Unit? {
+        if (track == null) return null
+        runCatching { track.stop() }
+        runCatching { track.release() }
+        if (activeAudioTrack === track) activeAudioTrack = null
+        return Unit
     }
 
     private fun startPrefetchIfPossible(
@@ -432,9 +492,9 @@ class SherpaTtsEngine(context: Context) {
                         isCancelled = { cancelFlag.get() || myGen != generation.get() }
                     )
                 } catch (t: Throwable) {
-                    val shortErr = (t.message ?: t.javaClass.simpleName).take(60)
-                    lastLoadError = shortErr
-                    Log.w(TAG, "sonnx segment synthesis failed: $shortErr")
+                    val root = unwrapThrowable(t)
+                    val detail = formatThrowable(root)
+                    recordLoadError(detail, root)
                     null
                 }
             }
@@ -526,7 +586,7 @@ class SherpaTtsEngine(context: Context) {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(8192)
-        return runCatching {
+        return try {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -544,9 +604,10 @@ class SherpaTtsEngine(context: Context) {
                 .setBufferSizeInBytes(minBuf * 2)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-        }.onFailure { err ->
-            Log.w(TAG, "sonnx AudioTrack build failed: ${err.message}")
-        }.getOrNull()
+        } catch (t: Throwable) {
+            Log.e(TAG, "sonnx AudioTrack build failed: ${formatThrowable(t)}", t)
+            null
+        }
     }
 
     private fun writeFloatPcmStreaming(track: AudioTrack, samples: FloatArray, myGen: Int): Boolean {
@@ -600,9 +661,23 @@ class SherpaTtsEngine(context: Context) {
     )
 
     companion object {
-        private const val TAG = "SherpaTtsEngine"
+        internal const val TAG = "SherpaTtsEngine"
         private const val MODELS_DIR_NAME = "tts_models"
         private const val LOW_RAM_THRESHOLD_BYTES = 900L * 1024L * 1024L
+
+        internal fun unwrapThrowable(t: Throwable): Throwable {
+            var cur = t
+            while (cur is InvocationTargetException && cur.targetException != null) {
+                cur = cur.targetException
+            }
+            return cur
+        }
+
+        internal fun formatThrowable(t: Throwable): String {
+            val root = unwrapThrowable(t)
+            val msg = root.message?.trim().orEmpty()
+            return if (msg.isNotEmpty()) "${root.javaClass.name}: $msg" else root.javaClass.name
+        }
     }
 }
 
@@ -610,9 +685,12 @@ class SherpaTtsEngine(context: Context) {
  * Reflective backend used ONLY when `BuildConfig.ENABLE_SHERPA_ONNX == true` and
  * `app/libs/sherpa-onnx*.aar` is packaged in the APK. Zero hard imports of Sherpa classes.
  *
- * Caches loaded `OfflineTts` instances keyed by model path for gapless segment generation;
- * when [keepOnlyOneLoaded] is true (low free RAM on 4GB tablet), evicts the previous model
- * before loading another.
+ * Matches the pinned `k2-fsa/sherpa-onnx` (`v2.0.4`) Kotlin API:
+ * - `OfflineTts(assetManager: AssetManager? = null, config: OfflineTtsConfig)`
+ * - `OfflineTtsVitsModelConfig(...)`
+ * - `OfflineTtsModelConfig(...)`
+ * - `OfflineTtsConfig(...)`
+ * - `OfflineTts.generate(text: String, sid: Int = 0, speed: Float = 1.0f): GeneratedAudio`
  */
 private class ReflectiveSherpaTtsBackend(
     private val ttsCls: Class<*>,
@@ -687,23 +765,58 @@ private class ReflectiveSherpaTtsBackend(
         isMmsModel: Boolean
     ): Any {
         val vitsConfig = vitsConfigCls.getDeclaredConstructor().newInstance()
-        setFieldIfPresent(vitsConfig, "model", modelFile.absolutePath)
-        setFieldIfPresent(vitsConfig, "tokens", tokensFile.absolutePath)
+        setFieldOrSetter(vitsConfig, "model", modelFile.absolutePath)
+        setFieldOrSetter(vitsConfig, "tokens", tokensFile.absolutePath)
         // Piper/VITS sets espeak-ng-data directory; MMS models omit both lexicon and dataDir.
         if (!isMmsModel && dataDir != null && dataDir.isDirectory) {
-            setFieldIfPresent(vitsConfig, "dataDir", dataDir.absolutePath)
+            setFieldOrSetter(vitsConfig, "dataDir", dataDir.absolutePath)
         }
 
         val modelConfig = modelConfigCls.getDeclaredConstructor().newInstance()
-        setFieldIfPresent(modelConfig, "vits", vitsConfig)
-        setFieldIfPresent(modelConfig, "numThreads", 2)
-        setFieldIfPresent(modelConfig, "debug", false)
-        setFieldIfPresent(modelConfig, "provider", "cpu")
+        setFieldOrSetter(modelConfig, "vits", vitsConfig)
+        setFieldOrSetter(modelConfig, "numThreads", 2)
+        setFieldOrSetter(modelConfig, "debug", false)
+        setFieldOrSetter(modelConfig, "provider", "cpu")
 
         val ttsConfig = ttsConfigCls.getDeclaredConstructor().newInstance()
-        setFieldIfPresent(ttsConfig, "model", modelConfig)
+        setFieldOrSetter(ttsConfig, "model", modelConfig)
 
-        return ttsCls.getConstructor(ttsConfigCls).newInstance(ttsConfig)
+        return instantiateOfflineTts(ttsConfig)
+    }
+
+    /**
+     * Pinned `k2-fsa/sherpa-onnx` Kotlin API (`v2.0.4`) exposes:
+     *   `public OfflineTts(android.content.res.AssetManager assetManager, OfflineTtsConfig config)`
+     * Passing `null` for `assetManager` triggers `newFromFile(config)`.
+     */
+    private fun instantiateOfflineTts(ttsConfig: Any): Any {
+        val ctors = ttsCls.constructors
+        val availableDesc = ctors.joinToString("; ") { c ->
+            c.parameterTypes.joinToString(", ", prefix = "(", postfix = ")") { it.name }
+        }
+        Log.d(SherpaTtsEngine.TAG, "OfflineTts constructors in linked AAR: $availableDesc")
+
+        val assetMgrCtor = try {
+            ttsCls.getConstructor(AssetManager::class.java, ttsConfigCls)
+        } catch (_: Throwable) {
+            null
+        }
+        if (assetMgrCtor != null) {
+            return assetMgrCtor.newInstance(null, ttsConfig)
+        }
+
+        val configOnlyCtor = try {
+            ttsCls.getConstructor(ttsConfigCls)
+        } catch (_: Throwable) {
+            null
+        }
+        if (configOnlyCtor != null) {
+            return configOnlyCtor.newInstance(ttsConfig)
+        }
+
+        throw NoSuchMethodError(
+            "No compatible OfflineTts constructor found for $ttsConfigCls. Available: $availableDesc"
+        )
     }
 
     override fun cancelActiveSynthesis() {
@@ -728,41 +841,53 @@ private class ReflectiveSherpaTtsBackend(
         }
     }
 
-    private fun setFieldIfPresent(target: Any, name: String, value: Any) {
-        runCatching {
-            val f = target.javaClass.getDeclaredField(name)
-            f.isAccessible = true
-            f.set(target, value)
-        }.onFailure {
-            val setter = "set" + name.replaceFirstChar { it.uppercaseChar() }
-            runCatching {
-                target.javaClass.methods.firstOrNull { it.name == setter && it.parameterCount == 1 }
-                    ?.invoke(target, value)
+    private fun setFieldOrSetter(target: Any, name: String, value: Any) {
+        val setter = "set" + name.replaceFirstChar { it.uppercaseChar() }
+        val setterMethod = target.javaClass.methods.firstOrNull {
+            it.name == setter && it.parameterCount == 1
+        }
+        if (setterMethod != null) {
+            try {
+                setterMethod.invoke(target, value)
+                return
+            } catch (t: Throwable) {
+                Log.w(SherpaTtsEngine.TAG, "Setter $setter failed on ${target.javaClass.simpleName}: ${SherpaTtsEngine.formatThrowable(t)}")
             }
         }
+        val f = target.javaClass.getDeclaredField(name)
+        f.isAccessible = true
+        f.set(target, value)
     }
 
     private fun readFieldOrGetter(target: Any, fieldName: String, getterName: String): Any? {
-        return runCatching {
-            val f = target.javaClass.getDeclaredField(fieldName)
-            f.isAccessible = true
-            f.get(target)
-        }.getOrElse {
-            runCatching { target.javaClass.getMethod(getterName).invoke(target) }.getOrNull()
+        return try {
+            target.javaClass.getMethod(getterName).invoke(target)
+        } catch (_: Throwable) {
+            try {
+                val f = target.javaClass.getDeclaredField(fieldName)
+                f.isAccessible = true
+                f.get(target)
+            } catch (t: Throwable) {
+                Log.w(SherpaTtsEngine.TAG, "Failed reading $fieldName/$getterName: ${SherpaTtsEngine.formatThrowable(t)}")
+                null
+            }
         }
     }
 
     companion object {
         fun createOrNoOp(onError: (String) -> Unit): SherpaTtsBackend {
-            return runCatching {
+            return try {
                 val ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts")
                 val ttsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
                 val modelConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
                 val vitsConfigCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig")
                 ReflectiveSherpaTtsBackend(ttsCls, ttsConfigCls, modelConfigCls, vitsConfigCls)
-            }.onFailure { err ->
-                onError(err.message ?: "Sherpa classes missing")
-            }.getOrDefault(NoOpSherpaTtsBackend)
+            } catch (t: Throwable) {
+                val detail = SherpaTtsEngine.formatThrowable(t)
+                Log.e(SherpaTtsEngine.TAG, "Failed linking Sherpa-ONNX classes: $detail", t)
+                onError(detail)
+                NoOpSherpaTtsBackend
+            }
         }
     }
 }
