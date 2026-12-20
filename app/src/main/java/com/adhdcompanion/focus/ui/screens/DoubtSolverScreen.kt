@@ -60,6 +60,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.adhdcompanion.focus.data.ai.DoubtBackend
 import com.adhdcompanion.focus.di.AppContainer
 import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
+import com.adhdcompanion.focus.jarvis.JarvisAgentBus
+import com.adhdcompanion.focus.jarvis.JarvisForegroundService
 import com.adhdcompanion.focus.model.EnergyLevel
 import com.adhdcompanion.focus.ui.components.SectionLabel
 import com.adhdcompanion.focus.ui.viewmodel.DoubtSolverViewModel
@@ -69,6 +71,7 @@ import com.adhdcompanion.focus.ui.viewmodel.ViewModelFactories
 fun DoubtSolverScreen(container: AppContainer) {
     val viewModel = viewModel<DoubtSolverViewModel>(factory = ViewModelFactories.doubtSolver(container))
     val state by viewModel.uiState.collectAsState()
+    val agentState by JarvisAgentBus.state.collectAsState()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -94,7 +97,17 @@ fun DoubtSolverScreen(container: AppContainer) {
 
     val voiceCommandPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> if (granted) viewModel.startVoiceCommand() }
+    ) { granted ->
+        if (granted) {
+            if (agentState.isServiceRunning) {
+                JarvisForegroundService.sendBargeIn(context)
+            } else {
+                viewModel.startVoiceCommand {
+                    container.faceAuthManager.verifyFromLifecycle(lifecycleOwner)
+                }
+            }
+        }
+    }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -161,11 +174,11 @@ fun DoubtSolverScreen(container: AppContainer) {
                             .weight(1f)
                             .testTag("jarvis_ptt_button")
                     ) {
-                        if (state.isVoiceCommandRouting) {
+                        if (state.isVoiceCommandRouting || agentState.isRouting) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         } else {
                             Icon(
-                                if (state.isVoiceCommandListening) Icons.Filled.Stop else Icons.Filled.Mic,
+                                if (state.isVoiceCommandListening || agentState.isListening) Icons.Filled.Stop else Icons.Filled.Mic,
                                 contentDescription = if (state.isVoiceCommandListening) "Stop listening" else "Push to talk voice command",
                                 modifier = Modifier.size(18.dp)
                             )
@@ -173,33 +186,51 @@ fun DoubtSolverScreen(container: AppContainer) {
                         Spacer(Modifier.width(8.dp))
                         Text(
                             when {
+                                agentState.isScreenAgentRunning ->
+                                    "Step ${agentState.screenAgentStep}/${agentState.screenAgentMaxSteps}"
+                                agentState.isServiceRunning && agentState.isSpeaking -> "Tap to interrupt"
                                 state.isVoiceCommandListening -> "Listening… tap to stop"
-                                state.isVoiceCommandRouting -> "Routing…"
+                                state.isVoiceCommandRouting || agentState.isRouting -> "Routing…"
+                                agentState.isServiceRunning -> "Barge-in mic"
                                 else -> "Voice command (PTT)"
                             }
                         )
                     }
 
-                    if (state.isSpeaking) {
-                        IconButton(
-                            onClick = viewModel::stopSpeaking,
-                            modifier = Modifier.testTag("jarvis_stop_tts_button")
+                    if (agentState.isScreenAgentRunning || state.isVoiceCommandRouting || agentState.isRouting || state.isSpeaking || agentState.isSpeaking) {
+                        OutlinedButton(
+                            onClick = { viewModel.stopActiveAgent(context) },
+                            modifier = Modifier.testTag("jarvis_stop_agent_button")
                         ) {
                             Icon(
                                 Icons.Filled.Stop,
-                                contentDescription = "Stop voice reply",
-                                tint = MaterialTheme.colorScheme.primary
+                                contentDescription = "Stop agent",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
                             )
+                            Spacer(Modifier.width(4.dp))
+                            Text("STOP AGENT", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
 
-                state.jarvisLastReply?.let { reply ->
+                val displayReply = state.jarvisLastReply ?: agentState.lastReply
+                val displayAction = state.jarvisLastAction?.wireName ?: agentState.lastActionWireName
+                if (agentState.isScreenAgentRunning) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = agentState.statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag("jarvis_agent_status")
+                    )
+                } else if (!displayReply.isNullOrBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = buildString {
-                            state.jarvisLastAction?.let { append("[${it.wireName}] ") }
-                            append(reply)
+                            displayAction?.let { append("[$it] ") }
+                            append(displayReply)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
@@ -208,7 +239,7 @@ fun DoubtSolverScreen(container: AppContainer) {
                     )
                 }
 
-                if (!state.jarvisAccessibilityEnabled || state.jarvisNeedsAccessibility) {
+                if (!state.jarvisAccessibilityEnabled || state.jarvisNeedsAccessibility || agentState.needsAccessibility) {
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = { JarvisAccessibilityService.openAccessibilitySettings(context) },

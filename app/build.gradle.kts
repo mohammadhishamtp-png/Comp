@@ -42,6 +42,10 @@ android {
         compose = true
     }
 
+    androidResources {
+        noCompress += "tflite"
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -89,6 +93,15 @@ dependencies {
 
     // On-device LiteRT-LM fallback (model imported dynamically to filesDir, never bundled)
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.0")
+
+    // On-device Face-ID gate (CameraX single-frame + ML Kit Face Detection + MobileFaceNet TFLite)
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("com.google.mlkit:face-detection:16.1.6")
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
+    implementation("com.google.guava:guava:32.1.3-android")
 
     // Encrypted local storage for API keys
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

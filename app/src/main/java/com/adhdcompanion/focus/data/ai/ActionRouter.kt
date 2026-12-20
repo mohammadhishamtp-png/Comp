@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class JarvisActionType(val wireName: String) {
@@ -18,11 +19,19 @@ enum class JarvisActionType(val wireName: String) {
     LOCK_DEVICE("lock_device"),
     PAY_UPI("pay_upi"),
     RUN_TERMUX("run_termux"),
+    OPEN_URL("open_url"),
+    BROWSE_AND_DOWNLOAD("browse_and_download"),
+    AUTO_TASK("auto_task"),
+    FIND_FILE("find_file"),
+    SEND_VOICE_NOTE("send_voice_note"),
+    SEND_WHATSAPP("send_whatsapp"),
+    SEND_SMS("send_sms"),
+    SCREEN_AGENT("screen_agent"),
     SPEAK_ONLY("speak_only");
 
     companion object {
         fun fromWire(value: String?): JarvisActionType? {
-            val normalized = value?.trim()?.lowercase() ?: return null
+            val normalized = value?.trim()?.lowercase(Locale.ROOT) ?: return null
             return entries.firstOrNull { it.wireName == normalized }
         }
     }
@@ -33,7 +42,14 @@ data class JarvisActionParams(
     val upiId: String = "",
     val name: String = "",
     val amount: String = "",
-    val script: String = ""
+    val script: String = "",
+    val url: String = "",
+    val query: String = "",
+    val contact: String = "",
+    val message: String = "",
+    val goal: String = "",
+    val filename: String = "",
+    val useTermux: Boolean = false
 )
 
 data class JarvisActionCommand(
@@ -59,188 +75,212 @@ sealed interface ActionRouteResult {
 }
 
 /**
- * Lightweight Groq tool-routing client (temperature = 0.2).
- *
- * - Device-control requests return strict JSON parsed into [JarvisActionCommand].
- * - Normal questions/chat return plain text via [ActionRouteResult.PlainText].
- * - Uses `openai/gpt-oss-120b` by default with `openai/gpt-oss-20b` fallback.
+ * Autonomous Groq tool-calling / action router for Hisham.
+ * Routes device, web download, messaging, Termux, and screen-agent requests to strict JSON
+ * at temperature = 0.2 while keeping normal Q&A as plain text.
+ * Uses `openai/gpt-oss-120b` primary with `openai/gpt-oss-20b` fallback.
  */
-class ActionRouter(
-    private val prefs: SecurePrefsManager,
-    client: OkHttpClient? = null
-) {
+class ActionRouter(private val prefs: SecurePrefsManager) {
+
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-
-    private val httpClient: OkHttpClient = client ?: OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .writeTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    suspend fun route(userInput: String): ActionRouteResult = withContext(Dispatchers.IO) {
-        val trimmed = userInput.trim()
-        if (trimmed.isBlank()) {
-            return@withContext ActionRouteResult.Unavailable("No voice command received.")
+    suspend fun route(
+        userMessage: String,
+        historySummary: String = ""
+    ): ActionRouteResult = withContext(Dispatchers.IO) {
+        val groqKey = prefs.groqApiKey?.trim().orEmpty()
+        if (groqKey.isEmpty()) {
+            return@withContext ActionRouteResult.Unavailable("No Groq API key configured.")
         }
 
-        val apiKey = prefs.groqApiKey
-        if (apiKey.isNullOrBlank()) {
-            return@withContext ActionRouteResult.Unavailable("Groq API key not configured.")
-        }
+        val models = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
+        var lastError = "Groq request failed."
 
-        val models = listOf(GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL)
-        var lastError: String? = null
+        val userPayload = if (historySummary.isNotBlank()) {
+            "Recent conversation context (use to resolve pronouns like 'that', 'it', 'the second one'):\n$historySummary\n\nLatest request from Hisham:\n$userMessage"
+        } else {
+            userMessage
+        }
 
         for (model in models) {
             try {
-                val rawContent = callGroq(apiKey = apiKey, model = model, userInput = trimmed)
-                return@withContext parseResponse(rawContent, modelUsed = model)
-            } catch (err: Exception) {
-                lastError = err.message ?: model
+                val raw = callGroq(groqKey, model, SYSTEM_PROMPT, userPayload)
+                val parsed = parseActionJson(raw)
+                return@withContext if (parsed != null) {
+                    ActionRouteResult.Action(command = parsed, modelUsed = model)
+                } else {
+                    ActionRouteResult.PlainText(text = raw.trim(), modelUsed = model)
+                }
+            } catch (e: IOException) {
+                lastError = e.message ?: "Network error contacting Groq."
+            } catch (e: Exception) {
+                lastError = e.message ?: "Groq routing error."
             }
         }
+        ActionRouteResult.Unavailable(lastError)
+    }
 
-        ActionRouteResult.Unavailable(lastError ?: "Groq action routing failed.")
+    /**
+     * Picks the best download link index from a numbered list of extracted DOM links
+     * using Groq at temperature = 0.2.
+     */
+    suspend fun selectBestLinkIndex(
+        userGoal: String,
+        numberedLinks: List<String>
+    ): Int? = withContext(Dispatchers.IO) {
+        val groqKey = prefs.groqApiKey?.trim().orEmpty()
+        if (groqKey.isEmpty() || numberedLinks.isEmpty()) return@withContext null
+
+        val prompt = buildString {
+            append("Goal from Hisham: $userGoal\n")
+            append("Candidate links (0-based index):\n")
+            numberedLinks.take(40).forEachIndexed { idx, line ->
+                append("$idx: $line\n")
+            }
+            append("Respond with ONLY the integer index of the single best downloadable file link, or -1 if none match.")
+        }
+
+        for (model in listOf(FALLBACK_MODEL, PRIMARY_MODEL)) {
+            val raw = runCatching {
+                callGroq(
+                    groqKey = groqKey,
+                    model = model,
+                    systemPrompt = "You are a precise file link selector. Output only a single integer index.",
+                    userMessage = prompt
+                )
+            }.getOrNull() ?: continue
+            val match = Regex("-?\\d+").find(raw)?.value?.toIntOrNull()
+            if (match != null && match in numberedLinks.indices) {
+                return@withContext match
+            }
+            if (match == -1) return@withContext null
+        }
+        null
     }
 
     private fun callGroq(
-        apiKey: String,
+        groqKey: String,
         model: String,
-        userInput: String
+        systemPrompt: String,
+        userMessage: String
     ): String {
-        val payload = mapOf(
-            "model" to model,
-            "stream" to false,
-            "temperature" to ROUTING_TEMPERATURE,
-            "max_tokens" to 256,
-            "messages" to listOf(
-                mapOf("role" to "system", "content" to SYSTEM_PROMPT_ACTION_ROUTER),
-                mapOf("role" to "user", "content" to userInput)
-            )
-        )
+        val body = JsonObject().apply {
+            addProperty("model", model)
+            addProperty("temperature", ROUTING_TEMPERATURE)
+            addProperty("max_completion_tokens", 512)
+            add("messages", gson.toJsonTree(
+                listOf(
+                    mapOf("role" to "system", "content" to systemPrompt),
+                    mapOf("role" to "user", "content" to userMessage)
+                )
+            ))
+        }
 
         val request = Request.Builder()
             .url(GROQ_CHAT_URL)
-            .header("Authorization", "Bearer ${apiKey.trim()}")
-            .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+            .addHeader("Authorization", "Bearer $groqKey")
+            .addHeader("Content-Type", "application/json")
+            .post(gson.toJson(body).toRequestBody(jsonMediaType))
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            val bodyString = response.body?.string().orEmpty()
+            val rawBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IOException("Groq $model HTTP ${response.code}")
+                throw IOException("Groq HTTP ${response.code}: ${rawBody.take(180)}")
             }
-            val root = JsonParser.parseString(bodyString).asJsonObject
+            val root = JsonParser.parseString(rawBody).asJsonObject
             val choices = root.getAsJsonArray("choices")
-                ?: throw IOException("Groq $model returned no choices")
-            if (choices.size() == 0) {
-                throw IOException("Groq $model returned empty choices")
+            if (choices == null || choices.size() == 0) {
+                throw IOException("Groq returned empty choices.")
             }
-            val content = choices[0].asJsonObject
-                .getAsJsonObject("message")
-                ?.get("content")
-                ?.takeIf { !it.isJsonNull }
-                ?.asString
-                ?.trim()
-            if (content.isNullOrBlank()) {
-                throw IOException("Groq $model returned empty content")
-            }
-            return content
+            val message = choices[0].asJsonObject.getAsJsonObject("message")
+            return message?.get("content")?.asString?.trim()
+                ?: throw IOException("Groq message content missing.")
         }
     }
 
-    internal fun parseResponse(rawContent: String, modelUsed: String): ActionRouteResult {
-        val cleaned = rawContent.trim()
+    internal fun parseActionJson(raw: String): JarvisActionCommand? {
+        val cleaned = raw.trim()
             .removePrefix("```json")
-            .removePrefix("```JSON")
             .removePrefix("```")
             .removeSuffix("```")
             .trim()
+        if (!cleaned.startsWith("{") || !cleaned.endsWith("}")) return null
 
-        val jsonObject = extractJsonObject(cleaned)
-        if (jsonObject != null) {
-            val actionType = JarvisActionType.fromWire(jsonObject.optString("action"))
-            if (actionType != null) {
-                val paramsObj = jsonObject.getAsJsonObjectOrNull("params")
-                val params = JarvisActionParams(
-                    appName = paramsObj?.optString("app_name").orEmpty(),
-                    upiId = paramsObj?.optString("upi_id").orEmpty(),
-                    name = paramsObj?.optString("name").orEmpty(),
-                    amount = paramsObj?.optString("amount").orEmpty(),
-                    script = paramsObj?.optString("script").orEmpty()
-                )
-                val reply = jsonObject.optString("reply")
-                    .ifBlank { defaultReplyFor(actionType) }
-                return ActionRouteResult.Action(
-                    command = JarvisActionCommand(
-                        action = actionType,
-                        params = params,
-                        reply = reply
-                    ),
-                    modelUsed = modelUsed
-                )
-            }
-        }
-
-        return ActionRouteResult.PlainText(
-            text = rawContent.trim(),
-            modelUsed = modelUsed
-        )
-    }
-
-    private fun extractJsonObject(text: String): JsonObject? {
-        if (!text.startsWith("{") || !text.endsWith("}")) return null
         return runCatching {
-            val element = JsonParser.parseString(text)
-            if (element.isJsonObject) element.asJsonObject else null
+            val obj = JsonParser.parseString(cleaned).asJsonObject
+            val action = JarvisActionType.fromWire(obj.get("action")?.asString) ?: return null
+            val paramsObj = obj.getAsJsonObject("params")
+            val params = JarvisActionParams(
+                appName = paramsObj.optString("app_name"),
+                upiId = paramsObj.optString("upi_id"),
+                name = paramsObj.optString("name"),
+                amount = paramsObj.optString("amount"),
+                script = paramsObj.optString("script"),
+                url = paramsObj.optString("url"),
+                query = paramsObj.optString("query"),
+                contact = paramsObj.optString("contact"),
+                message = paramsObj.optString("message"),
+                goal = paramsObj.optString("goal"),
+                filename = paramsObj.optString("filename"),
+                useTermux = paramsObj?.get("use_termux")?.takeIf { !it.isJsonNull }?.let {
+                    runCatching { it.asBoolean }.getOrDefault(false)
+                } ?: false
+            )
+            val reply = obj.optString("reply").ifBlank { "On it, Hisham." }
+            JarvisActionCommand(action = action, params = params, reply = reply)
         }.getOrNull()
     }
 
-    private fun JsonObject.getAsJsonObjectOrNull(key: String): JsonObject? {
-        val el = get(key) ?: return null
-        return if (el.isJsonObject) el.asJsonObject else null
-    }
-
-    private fun JsonObject.optString(key: String): String {
-        val el = get(key) ?: return ""
-        return if (el.isJsonPrimitive) el.asString.trim() else ""
-    }
-
-    private fun defaultReplyFor(action: JarvisActionType): String = when (action) {
-        JarvisActionType.OPEN_APP -> "Opening app."
-        JarvisActionType.LOCK_DEVICE -> "Locking screen."
-        JarvisActionType.PAY_UPI -> "Opening UPI payment for confirmation."
-        JarvisActionType.RUN_TERMUX -> "Running Termux script."
-        JarvisActionType.SPEAK_ONLY -> "Done."
+    private fun JsonObject?.optString(key: String): String {
+        val elem = this?.get(key) ?: return ""
+        return if (elem.isJsonNull) "" else runCatching { elem.asString.trim() }.getOrDefault("")
     }
 
     companion object {
         private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-        const val GROQ_PRIMARY_MODEL = "openai/gpt-oss-120b"
-        const val GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
+        const val PRIMARY_MODEL = "openai/gpt-oss-120b"
+        const val FALLBACK_MODEL = "openai/gpt-oss-20b"
         const val ROUTING_TEMPERATURE = 0.2
 
-        const val SYSTEM_PROMPT_ACTION_ROUTER =
-            "You are Kairos, a fast Android voice assistant on a 4GB RAM tablet.\n" +
-                "If the user asks to perform a device action (open an app, lock the screen, send a UPI payment, run a Termux script, or give a brief spoken acknowledgment), respond with ONLY a raw valid JSON object (no markdown fences, no extra prose):\n" +
-                "{\n" +
-                "  \"action\": \"open_app | lock_device | pay_upi | run_termux | speak_only\",\n" +
-                "  \"params\": {\n" +
-                "    \"app_name\": \"\",\n" +
-                "    \"upi_id\": \"\",\n" +
-                "    \"name\": \"\",\n" +
-                "    \"amount\": \"\",\n" +
-                "    \"script\": \"\"\n" +
-                "  },\n" +
-                "  \"reply\": \"Short spoken confirmation under 12 words\"\n" +
-                "}\n" +
-                "Rules:\n" +
-                "- Always pick exactly one action string from the list.\n" +
-                "- For pay_upi: copy any missing upi_id or amount as \"\". Never invent payment details.\n" +
-                "- For run_termux: use ~/storage/ paths only (never /sdcard).\n" +
-                "- Keep \"reply\" natural and strictly under 12 words.\n" +
-                "- For normal questions, explanations, or general chat, respond in concise plain text as usual (NOT JSON)."
+        private const val SYSTEM_PROMPT = """
+You are Kairos, Hisham's fast, loyal autonomous Android agent running on a Redmi Pad SE 4G.
+Always address him naturally as "Hisham" in every reply (never say "user").
+
+If Hisham is asking a normal knowledge, study, math, coding, or chat question, respond in concise plain text (NO JSON).
+
+If Hisham is asking to perform ANY device, web, file, messaging, payment, Termux, or multi-step screen action, respond with ONLY ONE strict JSON object (no markdown fences, no extra prose):
+{
+  "action": "open_app | lock_device | pay_upi | run_termux | open_url | browse_and_download | auto_task | find_file | send_voice_note | send_whatsapp | send_sms | screen_agent | speak_only",
+  "params": {
+    "app_name": "",
+    "upi_id": "",
+    "name": "",
+    "amount": "",
+    "script": "",
+    "url": "",
+    "query": "",
+    "contact": "",
+    "message": "",
+    "goal": "",
+    "filename": "",
+    "use_termux": false
+  },
+  "reply": "Short spoken confirmation addressing Hisham under 12 words"
+}
+
+Rules:
+- For web downloads ("open this site, find the PDF, download it") use "browse_and_download" with url + query/filename. Set use_termux=true if he mentions yt-dlp, curl, video download, or Termux.
+- For multi-step on-screen app control use "screen_agent" or "auto_task" with goal describing what to achieve.
+- For Termux scripts/commands ALWAYS use ~/storage/ paths, never /sdcard.
+- For pay_upi, populate upi_id, name, and amount; NEVER claim to enter the UPI PIN automatically.
+- For send_voice_note, send_whatsapp, or send_sms, populate contact and message.
+- Keep "reply" friendly, direct, and under 12 words addressing Hisham.
+"""
     }
 }

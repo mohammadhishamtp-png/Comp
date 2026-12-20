@@ -78,6 +78,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.adhdcompanion.focus.alarm.AlarmScheduler
 import com.adhdcompanion.focus.alarm.AlarmService
 import com.adhdcompanion.focus.alarm.TtsAvailabilityStatus
@@ -85,6 +86,9 @@ import com.adhdcompanion.focus.blocker.FocusBlockerAccessibilityService
 import com.adhdcompanion.focus.data.calendar.CalendarAccountInfo
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.jarvis.FaceAuthResult
+import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
+import com.adhdcompanion.focus.jarvis.JarvisForegroundService
 import com.adhdcompanion.focus.model.ExamCategoryCatalog
 import com.adhdcompanion.focus.ui.components.AmoledCard
 import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
@@ -165,6 +169,60 @@ fun SettingsScreen(
     var calendarAccounts by remember { mutableStateOf<List<CalendarAccountInfo>>(emptyList()) }
     var selectedCalName by remember { mutableStateOf(prefs.selectedGoogleCalendarName ?: "Not connected") }
     var autoSyncCal by remember { mutableStateOf(prefs.autoSyncPlannerToCalendar) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var autoExecuteMode by remember { mutableStateOf(prefs.autoExecuteMode) }
+    var continuousVoiceEnabled by remember { mutableStateOf(prefs.continuousVoiceEnabled) }
+    var isEnrollingFace by remember { mutableStateOf(false) }
+    var faceStatusText by remember {
+        mutableStateOf(
+            when {
+                !container.faceAuthManager.isModelAssetPresent() ->
+                    "Optional: place mobilefacenet.tflite in app/src/main/assets/"
+                container.faceAuthManager.isFaceEnrolled() -> "Hisham's Face-ID is enrolled."
+                else -> "Ready to enroll Hisham's Face-ID."
+            }
+        )
+    }
+    var jarvisA11yEnabled by remember { mutableStateOf(JarvisAccessibilityService.isServiceEnabled(context)) }
+
+    val continuousVoicePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micOk) {
+            prefs.continuousVoiceEnabled = true
+            continuousVoiceEnabled = true
+            JarvisForegroundService.start(context)
+        } else {
+            prefs.continuousVoiceEnabled = false
+            continuousVoiceEnabled = false
+        }
+    }
+
+    val enrollFacePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            faceStatusText = "Camera permission is needed to enroll Face-ID, Hisham."
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            isEnrollingFace = true
+            faceStatusText = "Looking for Hisham's face…"
+            val res = container.faceAuthManager.enrollFromLifecycle(lifecycleOwner)
+            isEnrollingFace = false
+            faceStatusText = when (res) {
+                is FaceAuthResult.Match -> "Hisham's Face-ID enrolled."
+                is FaceAuthResult.ModelMissing -> "Add mobilefacenet.tflite to app/src/main/assets/ first."
+                is FaceAuthResult.NoFaceDetected -> "No face detected. Try good lighting, Hisham."
+                is FaceAuthResult.PermissionMissing -> "Camera permission required."
+                is FaceAuthResult.Error -> res.message
+                else -> "Couldn't enroll face right now, Hisham."
+            }
+        }
+    }
 
     val calendarPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -726,6 +784,162 @@ fun SettingsScreen(
                     context.startActivity(intent)
                 }) {
                     Text("Allow exact alarms")
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+            HorizontalDivider(thickness = 0.75.dp, color = AmoledOutlineSubtle)
+            Spacer(Modifier.height(20.dp))
+
+            // 2b. Kairos Autonomous Voice & Face-ID
+            SectionLabel("Kairos Autonomous Agent")
+            Spacer(Modifier.height(8.dp))
+            AmoledCard(
+                containerColor = AmoledSurface,
+                borderColor = AmoledOutlineSubtle,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Auto-Execute Mode",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Skips extra confirmations when Hisham's Face-ID matches. UPI PIN stays manual.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = autoExecuteMode,
+                            onCheckedChange = { enabled ->
+                                autoExecuteMode = enabled
+                                prefs.autoExecuteMode = enabled
+                            },
+                            modifier = Modifier.testTag("jarvis_auto_execute_switch")
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Continuous Background Voice",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Zero-break listener with barge-in and STOP AGENT notification.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = continuousVoiceEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled) {
+                                    val perms = buildList {
+                                        add(Manifest.permission.RECORD_AUDIO)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            add(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                    }
+                                    val allGranted = perms.all {
+                                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+                                    }
+                                    if (allGranted) {
+                                        continuousVoiceEnabled = true
+                                        prefs.continuousVoiceEnabled = true
+                                        JarvisForegroundService.start(context)
+                                    } else {
+                                        continuousVoicePermLauncher.launch(perms.toTypedArray())
+                                    }
+                                } else {
+                                    continuousVoiceEnabled = false
+                                    prefs.continuousVoiceEnabled = false
+                                    JarvisForegroundService.stop(context)
+                                }
+                            },
+                            modifier = Modifier.testTag("jarvis_continuous_voice_switch")
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    Text(
+                        "On-Device Face-ID Gate",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnAmoled
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        faceStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnAmoledMuted
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { enrollFacePermLauncher.launch(Manifest.permission.CAMERA) },
+                            enabled = !isEnrollingFace,
+                            border = BorderStroke(0.75.dp, FocusEmerald.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("jarvis_enroll_face_button")
+                        ) {
+                            if (isEnrollingFace) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = FocusEmerald
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(
+                                if (isEnrollingFace) "Enrolling…" else "Enroll Face-ID",
+                                color = OnAmoled
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                JarvisAccessibilityService.openAccessibilitySettings(context)
+                                jarvisA11yEnabled = JarvisAccessibilityService.isServiceEnabled(context)
+                            },
+                            border = BorderStroke(0.75.dp, AmoledOutline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("jarvis_accessibility_settings_button")
+                        ) {
+                            Text(
+                                if (jarvisA11yEnabled) "Accessibility On" else "Enable Control",
+                                color = if (jarvisA11yEnabled) FocusEmerald else OnAmoled
+                            )
+                        }
+                    }
                 }
             }
 

@@ -19,6 +19,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Speaks text out loud. Tries expressive Gemini TTS first when online and a
@@ -37,6 +38,7 @@ class SpeechManager(
     private var pendingText: String? = null
     private var pendingOnDone: (() -> Unit)? = null
     private var pendingUtteranceId: String? = null
+    private val fileSynthCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
     private var mediaPlayer: MediaPlayer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main)
@@ -50,6 +52,12 @@ class SpeechManager(
                 androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                                mainHandler.post { cb(true) }
+                                return
+                            }
+                        }
                         if (utteranceId == pendingUtteranceId) {
                             val cb = pendingOnDone
                             pendingOnDone = null
@@ -59,6 +67,26 @@ class SpeechManager(
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                                mainHandler.post { cb(false) }
+                                return
+                            }
+                        }
+                        if (utteranceId == pendingUtteranceId) {
+                            val cb = pendingOnDone
+                            pendingOnDone = null
+                            pendingUtteranceId = null
+                            mainHandler.post { cb?.invoke() }
+                        }
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId != null) {
+                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                                mainHandler.post { cb(false) }
+                                return
+                            }
+                        }
                         if (utteranceId == pendingUtteranceId) {
                             val cb = pendingOnDone
                             pendingOnDone = null
@@ -116,6 +144,26 @@ class SpeechManager(
             return
         }
         speakWithAndroidTts(text, onDone)
+    }
+
+    /**
+     * Synthesizes spoken text directly to a WAV file on disk using Android's native TTS,
+     * used for `send_voice_note` sharing via FileProvider.
+     */
+    fun synthesizeToWavFile(text: String, outFile: File, onResult: (Boolean) -> Unit) {
+        val tts = androidTts
+        if (tts == null || !androidTtsReady || text.isBlank()) {
+            mainHandler.post { onResult(false) }
+            return
+        }
+        outFile.parentFile?.mkdirs()
+        val utteranceId = "kairos_synth_${System.currentTimeMillis()}"
+        fileSynthCallbacks[utteranceId] = onResult
+        val status = tts.synthesizeToFile(text, null, outFile, utteranceId)
+        if (status == TextToSpeech.ERROR) {
+            fileSynthCallbacks.remove(utteranceId)
+            mainHandler.post { onResult(false) }
+        }
     }
 
     private fun speakWithAndroidTts(text: String, onDone: (() -> Unit)?) {

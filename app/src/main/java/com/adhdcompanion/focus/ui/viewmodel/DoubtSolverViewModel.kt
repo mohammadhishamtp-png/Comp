@@ -10,7 +10,11 @@ import com.adhdcompanion.focus.data.ai.HybridDoubtEvent
 import com.adhdcompanion.focus.data.ai.JarvisActionType
 import com.adhdcompanion.focus.data.ai.LocalModelInfo
 import com.adhdcompanion.focus.di.AppContainer
+import com.adhdcompanion.focus.jarvis.FaceAuthResult
 import com.adhdcompanion.focus.jarvis.JarvisAccessibilityService
+import com.adhdcompanion.focus.jarvis.JarvisAgentBus
+import com.adhdcompanion.focus.jarvis.JarvisForegroundService
+import java.util.Locale
 import com.adhdcompanion.focus.model.BlockCategory
 import com.adhdcompanion.focus.model.DoubtSolution
 import com.adhdcompanion.focus.model.EnergyLevel
@@ -69,7 +73,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
         )
     }
 
-    fun startVoiceCommand() {
+    fun startVoiceCommand(faceVerifier: (suspend () -> FaceAuthResult)? = null) {
         if (!container.speechRecognitionManager.isAvailable()) {
             _uiState.value = _uiState.value.copy(
                 errorMessage = "Speech recognition isn't available on this device."
@@ -89,7 +93,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                     isVoiceCommandListening = false,
                     doubtText = spokenText
                 )
-                handleVoiceCommand(spokenText)
+                handleVoiceCommand(spokenText, faceVerifier)
             },
             onError = { message ->
                 _uiState.value = _uiState.value.copy(
@@ -108,18 +112,70 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
         _uiState.value = _uiState.value.copy(isVoiceCommandListening = false)
     }
 
-    private fun handleVoiceCommand(spokenText: String) {
+    fun stopActiveAgent(context: Context) {
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        container.speechManager.stop()
+        JarvisForegroundService.sendStopAgent(context)
+        _uiState.value = _uiState.value.copy(
+            isVoiceCommandRouting = false,
+            isVoiceCommandListening = false,
+            isSpeaking = false,
+            statusMessage = null,
+            jarvisLastReply = "Stopped, Hisham."
+        )
+    }
+
+    private fun handleVoiceCommand(
+        spokenText: String,
+        faceVerifier: (suspend () -> FaceAuthResult)? = null
+    ) {
+        val low = spokenText.lowercase(Locale.ROOT).trim()
+        if (STOP_PHRASES.any { low == it || low.startsWith("$it ") }) {
+            JarvisAgentBus.requestStop()
+            container.speechManager.stop()
+            _uiState.value = _uiState.value.copy(
+                isVoiceCommandRouting = false,
+                statusMessage = null,
+                jarvisLastReply = "Stopped, Hisham.",
+                isSpeaking = true
+            )
+            container.speechManager.speakNativeOnly("Stopped, Hisham.") {
+                _uiState.value = _uiState.value.copy(isSpeaking = false)
+            }
+            return
+        }
+
         activeGenerationJob?.cancel()
         activeGenerationJob = viewModelScope.launch {
+            JarvisAgentBus.clearStop()
             _uiState.value = _uiState.value.copy(
                 isVoiceCommandRouting = true,
                 statusMessage = "Routing voice command...",
                 errorMessage = null
             )
 
-            when (val routeResult = container.actionRouter.route(spokenText)) {
+            val history = JarvisAgentBus.getFormattedHistory()
+            when (val routeResult = container.actionRouter.route(spokenText, historySummary = history)) {
                 is ActionRouteResult.Action -> {
-                    val execResult = container.jarvisActionExecutor.execute(routeResult.command)
+                    val faceCheck = if (
+                        container.prefs.autoExecuteMode &&
+                        container.faceAuthManager.canAutoVerifyWithoutUi() &&
+                        faceVerifier != null &&
+                        routeResult.command.action != JarvisActionType.SPEAK_ONLY
+                    ) {
+                        faceVerifier()
+                    } else {
+                        null
+                    }
+                    val execResult = container.jarvisActionExecutor.execute(
+                        command = routeResult.command,
+                        faceCheckOverride = faceCheck,
+                        onSpeakUpdate = { update ->
+                            container.speechManager.speakNativeOnly(update)
+                        }
+                    )
+                    JarvisAgentBus.recordTurn(spokenText, execResult.spokenReply)
                     _uiState.value = _uiState.value.copy(
                         isVoiceCommandRouting = false,
                         statusMessage = null,
@@ -129,13 +185,13 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                         jarvisNeedsAccessibility = execResult.needsAccessibilitySettings,
                         isSpeaking = true
                     )
-                    // Speak ONLY the short reply field via Android native TTS.
                     container.speechManager.speakNativeOnly(execResult.spokenReply) {
                         _uiState.value = _uiState.value.copy(isSpeaking = false)
                     }
                 }
 
                 is ActionRouteResult.PlainText -> {
+                    JarvisAgentBus.recordTurn(spokenText, routeResult.text)
                     _uiState.value = _uiState.value.copy(
                         isVoiceCommandRouting = false,
                         statusMessage = null,
@@ -156,7 +212,6 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                 }
 
                 is ActionRouteResult.Unavailable -> {
-                    // Preserve existing Gemini / offline LiteRT-LM fallback path.
                     _uiState.value = _uiState.value.copy(
                         isVoiceCommandRouting = false,
                         statusMessage = null
@@ -165,6 +220,10 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
         }
+    }
+
+    private companion object {
+        val STOP_PHRASES = listOf("stop", "stop agent", "cancel", "abort", "halt")
     }
 
     fun updateDoubtText(text: String) {

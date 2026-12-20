@@ -127,6 +127,18 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_SYNC_CALENDAR, false)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SYNC_CALENDAR, value).apply()
 
+    var autoExecuteMode: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_AUTO_EXECUTE, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_AUTO_EXECUTE, value).apply()
+
+    var continuousVoiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_CONTINUOUS_VOICE, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_CONTINUOUS_VOICE, value).apply()
+
+    var enrolledFaceEmbedding: String?
+        get() = prefs.getString(KEY_JARVIS_FACE_EMBEDDING, null)?.trim()?.ifBlank { null }
+        set(value) = prefs.edit().putString(KEY_JARVIS_FACE_EMBEDDING, value?.trim()?.ifBlank { null }).apply()
+
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
     fun hasGroqApiKey(): Boolean = !groqApiKey.isNullOrBlank()
@@ -154,6 +166,9 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_SELECTED_CALENDAR_ID = "selected_google_calendar_id"
         private const val KEY_SELECTED_CALENDAR_NAME = "selected_google_calendar_name"
         private const val KEY_AUTO_SYNC_CALENDAR = "auto_sync_planner_to_calendar"
+        private const val KEY_JARVIS_AUTO_EXECUTE = "jarvis_auto_execute_mode"
+        private const val KEY_JARVIS_CONTINUOUS_VOICE = "jarvis_continuous_voice_enabled"
+        private const val KEY_JARVIS_FACE_EMBEDDING = "jarvis_enrolled_face_embedding"
 
         const val VOICE_GEMINI_WITH_FALLBACK = "gemini_with_fallback"
         const val VOICE_ANDROID_ONLY = "android_only"

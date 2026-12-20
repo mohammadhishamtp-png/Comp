@@ -10,7 +10,10 @@ import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.data.ai.ActionRouter
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
+import com.adhdcompanion.focus.jarvis.FaceAuthManager
 import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
+import com.adhdcompanion.focus.jarvis.ScreenAgentLoop
+import com.adhdcompanion.focus.jarvis.WebDownloadAgent
 import com.adhdcompanion.focus.data.calendar.GoogleCalendarSyncManager
 import com.adhdcompanion.focus.data.local.AppDatabase
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
@@ -109,7 +112,25 @@ class AppContainer(context: Context) {
         ActionRouter(prefs)
     }
 
+    val webDownloadAgent: WebDownloadAgent by lazy {
+        WebDownloadAgent(appContext, actionRouter)
+    }
+
+    val screenAgentLoop: ScreenAgentLoop by lazy {
+        ScreenAgentLoop(appContext, prefs, webDownloadAgent)
+    }
+
+    val faceAuthManager: FaceAuthManager by lazy {
+        FaceAuthManager(appContext, prefs)
+    }
+
     val jarvisActionExecutor: JarvisActionExecutor by lazy {
-        JarvisActionExecutor(appContext)
+        JarvisActionExecutor(
+            context = appContext,
+            prefs = prefs,
+            webDownloadAgent = webDownloadAgent,
+            screenAgentLoop = screenAgentLoop,
+            speechManager = speechManager
+        )
     }
 }
