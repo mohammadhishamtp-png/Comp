@@ -45,16 +45,15 @@ import java.util.concurrent.atomic.AtomicLong
  * Always-on foreground voice listener (`FOREGROUND_SERVICE_MICROPHONE`) powered by a single
  * persistent [ContinuousListener] (`AudioRecord` opened once for the service lifetime).
  *
- * Phase 1 resilience invariants:
- * - Warms `sonnx` (`SherpaTtsEngine.warmUpAsync`) and syncs offline Vosk on service start.
- * - English-only Vosk pre-check skips empty/`[unk]` noise clips before calling cloud APIs.
- * - STT chain: Groq Whisper -> Gemini inline audio transcription -> offline Vosk.
- * - Honors persisted `Retry-After` cooldowns (up to 60 min) via shared `RateLimitManager`.
- * - Never stays silent: when every STT engine is unavailable, speaks one short specific notice
- *   and sets `JarvisAgentBus.sttBannerMessage`.
- * - Ambiguous app names (e.g., `"open the LC player"` with both VLC & LC Browser) ask the user
- *   instead of guessing.
- * - Logs structured routing line (`KairosDebug`) after every accepted transcript.
+ * Phase 1b resilience & playback guarantees:
+ * - Warms `sonnx`, Android TTS, and offline Vosk in the background on service start.
+ * - Clips `< 700 ms` are NOT uploaded to cloud: run EN-mode Vosk + IntentFastPath locally
+ *   (so "stop", "lock", "open <app>" still work); if Vosk is unavailable, upload clips `>= 450 ms`.
+ * - Whisper Auto-mode rejects non-EN/ML transcripts after one `language=en` retry and says "Say that again."
+ * - Syncs "Interrupt by voice" barge-in setting (default OFF) directly into [ContinuousListener].
+ * - Caps spoken plain-text replies at 25 words (keeps full text in chat/history, speaks summary + "Details are on screen.").
+ * - Passes explicit `reason` and `caller` on every `stopSpeaking()` call.
+ * - Logs raw transcript, detected language, retry flag, software gain, and final routed action under `KairosDebug`.
  */
 class JarvisForegroundService : Service() {
 
@@ -94,7 +93,7 @@ class JarvisForegroundService : Service() {
             cancelScheduledCue()
             destroyRecognizer()
             val container = (application as App).container
-            container.speechManager.stopSpeaking()
+            container.speechManager.stopSpeaking(reason = "user_stop_agent", caller = "JarvisAgentBus.requestStop")
             continuousListener?.setTtsPlaying(false, POST_TTS_COOLDOWN_MS)
         }
     }
@@ -106,7 +105,7 @@ class JarvisForegroundService : Service() {
                 val stopTurn = activeTurnId.incrementAndGet()
                 JarvisAgentBus.requestStop()
                 val container = (application as App).container
-                container.speechManager.stopSpeaking()
+                container.speechManager.stopSpeaking(reason = "user_stop_action", caller = "ACTION_STOP_AGENT")
                 speakThenCooldown("Stopped.", turnId = stopTurn, forceLocal = true)
                 return START_STICKY
             }
@@ -116,7 +115,12 @@ class JarvisForegroundService : Service() {
             }
             ACTION_BARGE_IN -> {
                 Log.i(TAG, "ACTION_BARGE_IN received")
-                triggerBargeIn()
+                triggerBargeIn(reason = "manual_barge_in")
+                return START_STICKY
+            }
+            ACTION_SET_BARGE_IN_ENABLED -> {
+                val enabled = intent.getBooleanExtra(EXTRA_BARGE_IN_ENABLED, false)
+                continuousListener?.setBargeInByVoiceEnabled(enabled)
                 return START_STICKY
             }
         }
@@ -139,9 +143,11 @@ class JarvisForegroundService : Service() {
         ensureContinuousListenerStarted()
 
         val container = (application as App).container
-        // Background warm-up on service start so first reply uses sonnx & Vosk is ready
+        // Background warm-ups on service start so first reply never stalls or triggers init watchdog
+        container.speechManager.warmUpAndroidTtsAsync()
         container.ttsManager.sherpaTtsEngine.warmUpAsync()
         container.voskSttEngine.ensureModelCopiedAsync()
+        continuousListener?.setBargeInByVoiceEnabled(container.prefs.bargeInByVoiceEnabled)
 
         JarvisAgentBus.updateState {
             it.copy(
@@ -162,9 +168,12 @@ class JarvisForegroundService : Service() {
         val existing = continuousListener
         if (existing != null && existing.isRunning()) return
 
-        val listener = existing ?: ContinuousListener(this).also { continuousListener = it }
+        val container = (application as App).container
+        val listener = existing ?: ContinuousListener(this).also {
+            it.setBargeInByVoiceEnabled(container.prefs.bargeInByVoiceEnabled)
+            continuousListener = it
+        }
         if (telemetryJob == null) {
-            val container = (application as App).container
             telemetryJob = serviceScope.launch {
                 listener.telemetry.collect { tel ->
                     container.rateLimitManager.refreshCooldowns()
@@ -186,12 +195,11 @@ class JarvisForegroundService : Service() {
                 mainHandler.post { handleCapturedUtterance(utterance) }
             },
             onBargeIn = {
-                mainHandler.post { triggerBargeIn() }
+                mainHandler.post { triggerBargeIn(reason = "voice_barge_in") }
             },
             onError = { err ->
                 Log.e(TAG, "ContinuousListener error: $err")
                 mainHandler.post {
-                    val container = (application as App).container
                     JarvisAgentBus.updateState {
                         it.copy(
                             statusText = "Mic error: ${err.take(48)}",
@@ -216,12 +224,12 @@ class JarvisForegroundService : Service() {
         )
     }
 
-    private fun triggerBargeIn() {
+    private fun triggerBargeIn(reason: String) {
         activeTurnId.incrementAndGet()
         cancelTtsRearmWatchdog()
         cancelScheduledCue()
         val container = (application as App).container
-        container.speechManager.stopSpeaking()
+        container.speechManager.stopSpeaking(reason = reason, caller = "JarvisForegroundService.triggerBargeIn")
         continuousListener?.setTtsPlaying(false, 120L)
         JarvisAgentBus.updateState { it.copy(isSpeaking = false, statusText = "Listening…") }
     }
@@ -249,7 +257,8 @@ class JarvisForegroundService : Service() {
                         ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                         floor = utterance.noiseFloor.toInt(),
                         gate = utterance.speechGate.toInt(),
-                        rateLimitState = rlSummary
+                        rateLimitState = rlSummary,
+                        gainApplied = utterance.gainApplied
                     )
                 )
             }
@@ -265,13 +274,12 @@ class JarvisForegroundService : Service() {
     }
 
     /**
-     * Phase 1 resilient STT chain:
-     * 0. English-only Vosk pre-check: skips cloud upload if Vosk returns empty / `[unk]`.
-     *    NEVER applied in Malayalam or Auto mode.
-     * 1. Groq Whisper (respects persisted `RateLimitManager`; EN-only clean-clip top-12 app prompt).
-     * 2. Gemini inline audio transcription (same stored Gemini key; respects `RateLimitManager`).
-     * 3. Offline Vosk fallback (English small model).
-     * 4. If every engine is unavailable, speak one short specific message & show a banner.
+     * Phase 1b resilient STT chain:
+     * - Clips `< 700 ms` are NOT uploaded to cloud: run through local Vosk + `IntentFastPath` (EN mode).
+     *   If Vosk is unavailable, allow cloud upload for clips `>= 450 ms`.
+     * - EN-only Vosk pre-check skips empty/`[unk]` noise before calling cloud APIs.
+     * - Groq Whisper (`verbose_json`, `temperature=0`, Auto EN/ML lock + 1 EN retry)
+     *   -> Gemini inline WAV -> offline Vosk.
      */
     private suspend fun runSttChain(utterance: CapturedUtterance.Ready, captureEpoch: Long) {
         val container = (application as App).container
@@ -279,15 +287,68 @@ class JarvisForegroundService : Service() {
         val floor = utterance.noiseFloor.toInt()
         val gate = utterance.speechGate.toInt()
         val speechPct = (utterance.speechFrameRatio * 100).toInt()
+        val gain = utterance.gainApplied
+        val voskReady = container.voskSttEngine.isReady()
         val reasons = mutableListOf<String>()
 
+        // Short-clip rule (< 700 ms): never upload to cloud when Vosk is ready; run fast-path locally
+        if (utterance.durationMs < SHORT_CLIP_CLOUD_MIN_MS) {
+            if (langMode == SecurePrefsManager.STT_LANG_EN && voskReady) {
+                val shortText = container.voskSttEngine.transcribePcm(utterance.pcmBytes)
+                if (!isServiceActive || captureEpoch != activeTurnId.get()) return
+                if (!VoskSttEngine.isEmptyOrUnknown(shortText)) {
+                    val cleaned = shortText!!.trim()
+                    val low = cleaned.lowercase(Locale.ROOT)
+                    val isStop = STOP_PHRASES.any { low == it || low.startsWith("$it ") }
+                    val fastMatch = container.intentFastPath.matchResult(cleaned)
+                    if (isStop || fastMatch !is FastPathResult.NotMatched) {
+                        JarvisAgentBus.updateState { it.copy(lastSttEngine = "vosk_short", sttBannerMessage = null) }
+                        handleRecognizedUtterance(
+                            utterance = cleaned,
+                            engineLabel = "vosk:short",
+                            floor = floor,
+                            gate = gate,
+                            speechRatioPct = speechPct,
+                            detectedLang = "en",
+                            retriedEn = false,
+                            gainApplied = gain
+                        )
+                        return
+                    }
+                    Log.i(TAG, "Short clip (${utterance.durationMs}ms) Vosk=\"$cleaned\" did not match fast-path — skipping cloud")
+                } else {
+                    Log.i(TAG, "Short clip (${utterance.durationMs}ms) Vosk empty/[unk] — skipping cloud")
+                }
+                JarvisAgentBus.recordDebugTurn(
+                    DebugTurnEntry(
+                        sttRaw = shortText.orEmpty(),
+                        engine = "vosk_short",
+                        routedAction = "skipped_short_clip(${utterance.durationMs}ms)",
+                        reply = "<no upload>",
+                        ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
+                        floor = floor,
+                        gate = gate,
+                        rateLimitState = container.rateLimitManager.debugSummary(),
+                        detectedLang = "en",
+                        gainApplied = gain
+                    )
+                )
+                return
+            } else if (utterance.durationMs < SHORT_CLIP_NO_VOSK_UPLOAD_MIN_MS) {
+                Log.i(TAG, "Short clip (${utterance.durationMs}ms < ${SHORT_CLIP_NO_VOSK_UPLOAD_MIN_MS}ms) with Vosk unavailable — dropped")
+                return
+            }
+            // Else Vosk unavailable and clip >= 450 ms: allow cloud upload
+        }
+
+        // Standard EN-only Vosk pre-check for clips >= 700 ms
         var voskPrecheckText: String? = null
-        if (langMode == SecurePrefsManager.STT_LANG_EN && container.voskSttEngine.isReady()) {
+        if (langMode == SecurePrefsManager.STT_LANG_EN && voskReady) {
             val preText = container.voskSttEngine.transcribePcm(utterance.pcmBytes)
             if (preText != null) {
                 if (VoskSttEngine.isEmptyOrUnknown(preText)) {
                     val rl = container.rateLimitManager.debugSummary()
-                    Log.i(TAG, "Vosk EN pre-check returned empty/[unk] — skipped cloud upload (dur=${utterance.durationMs}ms speech=$speechPct%)")
+                    Log.i(TAG, "Vosk EN pre-check returned empty/[unk] — skipped cloud upload (dur=${utterance.durationMs}ms speech=$speechPct% gain=${"%.2f".format(Locale.US, gain)}x)")
                     JarvisAgentBus.recordDebugTurn(
                         DebugTurnEntry(
                             sttRaw = preText,
@@ -297,7 +358,9 @@ class JarvisForegroundService : Service() {
                             ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                             floor = floor,
                             gate = gate,
-                            rateLimitState = rl
+                            rateLimitState = rl,
+                            detectedLang = "en",
+                            gainApplied = gain
                         )
                     )
                     return
@@ -306,7 +369,7 @@ class JarvisForegroundService : Service() {
             }
         }
 
-        // 1. Groq Whisper
+        // 1. Groq Whisper (verbose_json, temp=0, EN/ML language lock)
         if (container.prefs.hasGroqApiKey()) {
             if (!container.rateLimitManager.isCoolingDown(RateLimitedProvider.GROQ)) {
                 val appLabels = if (container.prefs.whisperAppPromptEnabled && langMode == SecurePrefsManager.STT_LANG_EN) {
@@ -321,13 +384,14 @@ class JarvisForegroundService : Service() {
                     meanRms = utterance.meanRms,
                     noiseFloor = utterance.noiseFloor,
                     speechGate = utterance.speechGate,
+                    gainApplied = gain,
                     installedAppLabels = appLabels
                 )
                 if (!isServiceActive || captureEpoch != activeTurnId.get()) return
                 when (result) {
                     is WhisperResult.Transcript -> {
-                        val langLabel = "w:${result.whisperLangHint ?: "auto"}/${result.fallbackLocale}"
-                        lastLanguageWasMalayalam = result.whisperLangHint == "ml" ||
+                        val langLabel = "w:${result.detectedLanguage}/${result.fallbackLocale}"
+                        lastLanguageWasMalayalam = result.detectedLanguage == "ml" ||
                             BilingualTextSplitter.containsMalayalam(result.text)
                         JarvisAgentBus.updateState {
                             it.copy(lastSttEngine = "groq", sttBannerMessage = null)
@@ -337,8 +401,37 @@ class JarvisForegroundService : Service() {
                             engineLabel = "groq:$langLabel",
                             floor = floor,
                             gate = gate,
-                            speechRatioPct = speechPct
+                            speechRatioPct = speechPct,
+                            detectedLang = result.detectedLanguage,
+                            retriedEn = result.retriedWithEn,
+                            gainApplied = result.gainApplied
                         )
+                        return
+                    }
+                    is WhisperResult.RejectedLanguage -> {
+                        val rl = container.rateLimitManager.debugSummary()
+                        Log.w(
+                            ROUTING_LOG_TAG,
+                            "TURN_DROPPED_LANG raw=\"${result.rawText.take(80)}\" detLang=${result.detectedLanguage} " +
+                                "retryEn=${result.retriedWithEn} gain=${"%.2f".format(Locale.US, result.gainApplied)}x $rl"
+                        )
+                        JarvisAgentBus.recordDebugTurn(
+                            DebugTurnEntry(
+                                sttRaw = result.rawText,
+                                engine = "groq",
+                                routedAction = "lang_rejected(${result.detectedLanguage})",
+                                reply = "Say that again.",
+                                ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
+                                floor = floor,
+                                gate = gate,
+                                rateLimitState = rl,
+                                detectedLang = result.detectedLanguage,
+                                retriedEn = result.retriedWithEn,
+                                gainApplied = result.gainApplied
+                            )
+                        )
+                        val dropTurn = activeTurnId.incrementAndGet()
+                        speakThenCooldown("Say that again.", turnId = dropTurn, forceLocal = true)
                         return
                     }
                     is WhisperResult.FilteredHallucination -> {
@@ -352,7 +445,8 @@ class JarvisForegroundService : Service() {
                                 ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                                 floor = floor,
                                 gate = gate,
-                                rateLimitState = rl
+                                rateLimitState = rl,
+                                gainApplied = gain
                             )
                         )
                         return
@@ -368,7 +462,8 @@ class JarvisForegroundService : Service() {
                                 ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                                 floor = floor,
                                 gate = gate,
-                                rateLimitState = rl
+                                rateLimitState = rl,
+                                gainApplied = gain
                             )
                         )
                         return
@@ -398,8 +493,9 @@ class JarvisForegroundService : Service() {
                 gemResult.onSuccess { text ->
                     val cleaned = text.trim()
                     if (cleaned.isNotBlank()) {
-                        lastLanguageWasMalayalam = langMode == SecurePrefsManager.STT_LANG_ML ||
+                        val isMl = langMode == SecurePrefsManager.STT_LANG_ML ||
                             BilingualTextSplitter.containsMalayalam(cleaned)
+                        lastLanguageWasMalayalam = isMl
                         JarvisAgentBus.updateState {
                             it.copy(lastSttEngine = "gemini", sttBannerMessage = null)
                         }
@@ -408,7 +504,10 @@ class JarvisForegroundService : Service() {
                             engineLabel = "gemini:$langMode",
                             floor = floor,
                             gate = gate,
-                            speechRatioPct = speechPct
+                            speechRatioPct = speechPct,
+                            detectedLang = if (isMl) "ml" else "en",
+                            retriedEn = false,
+                            gainApplied = gain
                         )
                         return
                     } else {
@@ -425,8 +524,8 @@ class JarvisForegroundService : Service() {
             reasons.add("Gemini key missing")
         }
 
-        // 3. Offline Vosk fallback (reuse pre-check result if available to avoid double decoding)
-        val voskText = voskPrecheckText ?: if (container.voskSttEngine.isReady()) {
+        // 3. Offline Vosk fallback
+        val voskText = voskPrecheckText ?: if (voskReady) {
             container.voskSttEngine.transcribePcm(utterance.pcmBytes)
         } else {
             reasons.add("Vosk missing")
@@ -444,7 +543,10 @@ class JarvisForegroundService : Service() {
                 engineLabel = "vosk:offline",
                 floor = floor,
                 gate = gate,
-                speechRatioPct = speechPct
+                speechRatioPct = speechPct,
+                detectedLang = "en",
+                retriedEn = false,
+                gainApplied = gain
             )
             return
         } else if (voskText != null) {
@@ -477,7 +579,8 @@ class JarvisForegroundService : Service() {
                 ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                 floor = floor,
                 gate = gate,
-                rateLimitState = rlSummary
+                rateLimitState = rlSummary,
+                gainApplied = gain
             )
         )
 
@@ -502,9 +605,6 @@ class JarvisForegroundService : Service() {
         return if (sec >= 120L) "${(sec + 59L) / 60L} minutes" else "$sec seconds"
     }
 
-    /**
-     * Explicit user opt-in last resort ONLY (`prefs.allowSpeechRecognizerFallback == true`).
-     */
     private fun startOptInSpeechRecognizer() {
         val container = (application as App).container
         if (!container.prefs.allowSpeechRecognizerFallback) return
@@ -538,7 +638,7 @@ class JarvisForegroundService : Service() {
                         reply = "<none>",
                         ttsEngine = JarvisAgentBus.state.value.lastTtsEngine,
                         floor = continuousListener?.telemetry?.value?.noiseFloor?.toInt() ?: 0,
-                        gate = continuousListener?.telemetry?.value?.speechGate?.toInt() ?: 350,
+                        gate = continuousListener?.telemetry?.value?.speechGate?.toInt() ?: 120,
                         rateLimitState = rl
                     )
                 )
@@ -549,14 +649,17 @@ class JarvisForegroundService : Service() {
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
                 if (text.isBlank()) return
-                lastLanguageWasMalayalam = langSpec.mode == "ml" ||
-                    BilingualTextSplitter.containsMalayalam(text)
+                val isMl = langSpec.mode == "ml" || BilingualTextSplitter.containsMalayalam(text)
+                lastLanguageWasMalayalam = isMl
                 handleRecognizedUtterance(
                     utterance = text,
                     engineLabel = "sr_optin:${langSpec.fallbackLocale}",
                     floor = continuousListener?.telemetry?.value?.noiseFloor?.toInt() ?: 0,
-                    gate = continuousListener?.telemetry?.value?.speechGate?.toInt() ?: 350,
-                    speechRatioPct = 100
+                    gate = continuousListener?.telemetry?.value?.speechGate?.toInt() ?: 120,
+                    speechRatioPct = 100,
+                    detectedLang = if (isMl) "ml" else "en",
+                    retriedEn = false,
+                    gainApplied = 1.0
                 )
             }
         })
@@ -575,14 +678,17 @@ class JarvisForegroundService : Service() {
         engineLabel: String,
         floor: Int,
         gate: Int,
-        speechRatioPct: Int
+        speechRatioPct: Int,
+        detectedLang: String,
+        retriedEn: Boolean,
+        gainApplied: Double
     ) {
         val turnId = activeTurnId.incrementAndGet()
         val container = (application as App).container
         val rlSummary = container.rateLimitManager.debugSummary()
         cancelTtsRearmWatchdog()
         cancelScheduledCue()
-        container.speechManager.stopSpeaking()
+        container.speechManager.stopSpeaking(reason = "new_turn", caller = "JarvisForegroundService.handleRecognizedUtterance")
         activeCommandJob?.cancel()
 
         val low = utterance.lowercase(Locale.ROOT).trim()
@@ -601,7 +707,10 @@ class JarvisForegroundService : Service() {
                 text = "Stopped.",
                 turnId = turnId,
                 forceLocal = true,
-                debugContext = PendingDebugTurn(utterance, engineLabel, "stop_agent", floor, gate, speechRatioPct)
+                debugContext = PendingDebugTurn(
+                    utterance, engineLabel, "stop_agent", floor, gate, speechRatioPct,
+                    detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                )
             )
             return
         }
@@ -636,14 +745,17 @@ class JarvisForegroundService : Service() {
                         text = memResult.spokenReply,
                         turnId = turnId,
                         forceLocal = true,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, memResult.tag, floor, gate, speechRatioPct, safeReply)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, memResult.tag, floor, gate, speechRatioPct,
+                            redactedReply = safeReply, detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                     return@launch
                 }
                 MemoryFastPath.MemoryFastPathResult.NotMatched -> Unit
             }
 
-            // 1. Deterministic fast-path with ambiguity disambiguation (e.g., "VLC or LC Browser?")
+            // 1. Deterministic fast-path with ambiguity disambiguation
             when (val fastRes = container.intentFastPath.matchResult(utterance)) {
                 is FastPathResult.Ambiguous -> {
                     if (turnId != activeTurnId.get()) return@launch
@@ -660,7 +772,10 @@ class JarvisForegroundService : Service() {
                     speakThenCooldown(
                         text = fastRes.spokenQuestion,
                         turnId = turnId,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, "ambiguous_app", floor, gate, speechRatioPct)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, "ambiguous_app", floor, gate, speechRatioPct,
+                            detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                     return@launch
                 }
@@ -682,7 +797,10 @@ class JarvisForegroundService : Service() {
                             text = "Stopped.",
                             turnId = turnId,
                             forceLocal = true,
-                            debugContext = PendingDebugTurn(utterance, engineLabel, "fast:stop", floor, gate, speechRatioPct)
+                            debugContext = PendingDebugTurn(
+                                utterance, engineLabel, "fast:stop", floor, gate, speechRatioPct,
+                                detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                            )
                         )
                         return@launch
                     }
@@ -711,7 +829,10 @@ class JarvisForegroundService : Service() {
                     speakThenCooldown(
                         text = result.spokenReply,
                         turnId = turnId,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, actionLabel, floor, gate, speechRatioPct)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, actionLabel, floor, gate, speechRatioPct,
+                            detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                     return@launch
                 }
@@ -725,7 +846,7 @@ class JarvisForegroundService : Service() {
                 val reply = if (lastLanguageWasMalayalam || container.prefs.sttLanguageMode == "ml") {
                     "എനിക്ക് മനസ്സിലായില്ല."
                 } else {
-                    "I did not catch that."
+                    "Say that again."
                 }
                 JarvisAgentBus.updateState {
                     it.copy(
@@ -739,7 +860,10 @@ class JarvisForegroundService : Service() {
                     text = reply,
                     turnId = turnId,
                     forceLocal = true,
-                    debugContext = PendingDebugTurn(utterance, engineLabel, "short_ignored($wordCount w)", floor, gate, speechRatioPct)
+                    debugContext = PendingDebugTurn(
+                        utterance, engineLabel, "short_ignored($wordCount w)", floor, gate, speechRatioPct,
+                        detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                    )
                 )
                 return@launch
             }
@@ -783,25 +907,33 @@ class JarvisForegroundService : Service() {
                     speakThenCooldown(
                         text = result.spokenReply,
                         turnId = turnId,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, result.action.wireName, floor, gate, speechRatioPct)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, result.action.wireName, floor, gate, speechRatioPct,
+                            detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                 }
 
                 is ActionRouteResult.PlainText -> {
-                    JarvisAgentBus.recordTurn(utterance, route.text)
-                    container.conversationBuffer.recordTurn(turnId, utterance, route.text)
+                    val fullText = route.text
+                    val spokenText = trimSpokenReplyIfLong(fullText)
+                    JarvisAgentBus.recordTurn(utterance, fullText)
+                    container.conversationBuffer.recordTurn(turnId, utterance, fullText)
                     JarvisAgentBus.updateState {
                         it.copy(
                             isRouting = false,
                             lastActionWireName = "speak_only",
-                            lastReply = route.text,
-                            statusText = route.text
+                            lastReply = fullText,
+                            statusText = spokenText
                         )
                     }
                     speakThenCooldown(
-                        text = route.text,
+                        text = spokenText,
                         turnId = turnId,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, "speak_only", floor, gate, speechRatioPct)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, "speak_only", floor, gate, speechRatioPct,
+                            detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                 }
 
@@ -823,11 +955,32 @@ class JarvisForegroundService : Service() {
                         text = msg,
                         turnId = turnId,
                         forceLocal = true,
-                        debugContext = PendingDebugTurn(utterance, engineLabel, "unavailable:${route.reason.take(24)}", floor, gate, speechRatioPct)
+                        debugContext = PendingDebugTurn(
+                            utterance, engineLabel, "unavailable:${route.reason.take(24)}", floor, gate, speechRatioPct,
+                            detectedLang = detectedLang, retriedEn = retriedEn, gainApplied = gainApplied
+                        )
                     )
                 }
             }
         }
+    }
+
+    /**
+     * If a plain-text reply exceeds 25 words, speaks a short summary (~20 words) plus
+     * "Details are on screen." while keeping the full text visible in chat/lastReply.
+     */
+    private fun trimSpokenReplyIfLong(fullText: String): String {
+        val trimmed = fullText.trim()
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size <= MAX_SPOKEN_WORDS) return trimmed
+        val firstSentence = trimmed.split(Regex("(?<=[.!?])\\s+")).firstOrNull()?.trim().orEmpty()
+        val firstWords = firstSentence.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val summary = if (firstWords.size in 4..MAX_SPOKEN_WORDS) {
+            firstSentence
+        } else {
+            words.take(20).joinToString(" ").trimEnd(',', ';', ':', '-') + "."
+        }
+        return "$summary Details are on screen."
     }
 
     private data class PendingDebugTurn(
@@ -837,7 +990,10 @@ class JarvisForegroundService : Service() {
         val floor: Int,
         val gate: Int,
         val speechRatioPct: Int,
-        val redactedReply: String? = null
+        val redactedReply: String? = null,
+        val detectedLang: String = "",
+        val retriedEn: Boolean = false,
+        val gainApplied: Double = 1.0
     )
 
     private fun countWords(raw: String): Int {
@@ -877,11 +1033,12 @@ class JarvisForegroundService : Service() {
                 val rl = container.rateLimitManager.debugSummary()
                 if (debugContext != null) {
                     val loggedReply = debugContext.redactedReply ?: text
-                    // Structured routing log required after every accepted transcript
                     Log.i(
                         ROUTING_LOG_TAG,
                         "TURN stt=\"${debugContext.sttRaw.replace('\n', ' ').take(100)}\" " +
-                            "sttEngine=${debugContext.engine} action=${debugContext.routedAction} " +
+                            "sttEngine=${debugContext.engine} detLang=${debugContext.detectedLang.ifBlank { "?" }} " +
+                            "retryEn=${debugContext.retriedEn} gain=${"%.2f".format(Locale.US, debugContext.gainApplied)}x " +
+                            "action=${debugContext.routedAction} " +
                             "reply=\"${loggedReply.replace('\n', ' ').take(120)}\" " +
                             "tts=$usedTts floor=${debugContext.floor} gate=${debugContext.gate} " +
                             "speech=${debugContext.speechRatioPct}% $rl"
@@ -895,7 +1052,10 @@ class JarvisForegroundService : Service() {
                             ttsEngine = usedTts,
                             floor = debugContext.floor,
                             gate = debugContext.gate,
-                            rateLimitState = rl
+                            rateLimitState = rl,
+                            detectedLang = debugContext.detectedLang,
+                            retriedEn = debugContext.retriedEn,
+                            gainApplied = debugContext.gainApplied
                         )
                     )
                 }
@@ -924,12 +1084,13 @@ class JarvisForegroundService : Service() {
         JarvisAgentBus.updateState { it.copy(isSpeaking = true, lastTtsFinal = text) }
 
         cancelTtsRearmWatchdog()
-        val watchdogMs = (text.trim().length * 100L + 6_000L).coerceIn(7_000L, 28_000L)
+        // Generous safety rearm only (never clips a 40-word reply or fires during normal synthesis/drain)
+        val watchdogMs = (text.trim().length * 110L + 15_000L).coerceAtLeast(20_000L)
         val watchdog = Runnable {
             ttsRearmWatchdog = null
             if (turnId == activeTurnId.get()) {
-                Log.w(TAG, "TTS watchdog fired after ${watchdogMs}ms — releasing half-duplex")
-                container.speechManager.stopSpeaking()
+                Log.w(TAG, "Service TTS safety rearm fired after ${watchdogMs}ms — releasing half-duplex")
+                container.speechManager.stopSpeaking(reason = "service_safety_timeout", caller = "JarvisForegroundService.ttsRearmWatchdog")
                 finishTurn()
             }
         }
@@ -1078,8 +1239,13 @@ class JarvisForegroundService : Service() {
         const val ACTION_STOP_AGENT = "com.adhdcompanion.focus.ACTION_STOP_AGENT"
         const val ACTION_STOP_SERVICE = "com.adhdcompanion.focus.ACTION_STOP_SERVICE"
         const val ACTION_BARGE_IN = "com.adhdcompanion.focus.ACTION_BARGE_IN"
+        const val ACTION_SET_BARGE_IN_ENABLED = "com.adhdcompanion.focus.ACTION_SET_BARGE_IN_ENABLED"
+        const val EXTRA_BARGE_IN_ENABLED = "extra_barge_in_enabled"
 
         private const val POST_TTS_COOLDOWN_MS = ContinuousListener.POST_TTS_COOLDOWN_MS
+        private const val SHORT_CLIP_CLOUD_MIN_MS = 700L
+        private const val SHORT_CLIP_NO_VOSK_UPLOAD_MIN_MS = 450L
+        private const val MAX_SPOKEN_WORDS = 25
         private const val UNAVAILABLE_NOTICE_COOLDOWN_MS = 20_000L
         private val STOP_PHRASES = listOf("stop", "stop agent", "cancel", "abort", "halt")
 
@@ -1098,6 +1264,15 @@ class JarvisForegroundService : Service() {
         fun sendBargeIn(context: Context) {
             val intent = Intent(context, JarvisForegroundService::class.java).apply {
                 action = ACTION_BARGE_IN
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun setBargeInByVoiceEnabled(context: Context, enabled: Boolean) {
+            if (!JarvisAgentBus.state.value.isServiceRunning) return
+            val intent = Intent(context, JarvisForegroundService::class.java).apply {
+                action = ACTION_SET_BARGE_IN_ENABLED
+                putExtra(EXTRA_BARGE_IN_ENABLED, enabled)
             }
             runCatching { context.startService(intent) }
         }

@@ -24,13 +24,19 @@ data class DebugTurnEntry(
     val floor: Int,
     val gate: Int,
     val rateLimitState: String,
+    val detectedLang: String = "",
+    val retriedEn: Boolean = false,
+    val gainApplied: Double = 1.0,
     val timestampMillis: Long = System.currentTimeMillis()
 ) {
     fun formatLine(): String {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(timestampMillis))
         val stt = sttRaw.replace('\n', ' ').trim().ifBlank { "<empty>" }.take(60)
         val rep = reply.replace('\n', ' ').trim().ifBlank { "<none>" }.take(60)
-        return "[$ts] stt=\"$stt\" ($engine) -> $routedAction | reply=\"$rep\" | tts=$ttsEngine | floor=$floor gate=$gate | $rateLimitState"
+        val langPart = if (detectedLang.isNotBlank()) " det=$detectedLang" else ""
+        val retryPart = if (retriedEn) " retryEn=1" else ""
+        val gainPart = " gain=%.1fx".format(Locale.US, gainApplied)
+        return "[$ts] stt=\"$stt\" ($engine$langPart$retryPart$gainPart) -> $routedAction | reply=\"$rep\" | tts=$ttsEngine | floor=$floor gate=$gate | $rateLimitState"
     }
 }
 
@@ -52,7 +58,7 @@ data class JarvisAgentState(
     val lastTtsEngine: String = "auto",
     val sttBannerMessage: String? = null,
     val vadFloor: Int = 0,
-    val vadGate: Int = 350,
+    val vadGate: Int = 120,
     val vadState: String = "STOPPED",
     val rateLimitSummary: String = "groq=0/h(ok) gemini=0/h(ok)",
     val debugLine: String? = null,

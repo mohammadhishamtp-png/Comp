@@ -23,8 +23,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 enum class VadState {
@@ -50,7 +53,8 @@ sealed interface CapturedUtterance {
         val meanRms: Double,
         val noiseFloor: Double,
         val speechGate: Double,
-        val speechFrameRatio: Double
+        val speechFrameRatio: Double,
+        val gainApplied: Double = 1.0
     ) : CapturedUtterance
 
     data class Rejected(
@@ -60,7 +64,8 @@ sealed interface CapturedUtterance {
         val meanRms: Double,
         val noiseFloor: Double,
         val speechGate: Double,
-        val speechFrameRatio: Double
+        val speechFrameRatio: Double,
+        val gainApplied: Double = 1.0
     ) : CapturedUtterance
 }
 
@@ -68,18 +73,19 @@ sealed interface CapturedUtterance {
  * Single always-on `AudioRecord` (16 kHz mono 16-bit PCM, `AudioSource.VOICE_RECOGNITION`)
  * kept open for the lifetime of `JarvisForegroundService` — never stopped/restarted per turn.
  *
- * Features:
- * - Enables `NoiseSuppressor`, `AutomaticGainControl`, and `AcousticEchoCanceler` when available
- *   and releases all effects together with the recorder.
- * - 500 ms circular pre-roll ring buffer.
- * - Adaptive VAD: noise floor = running 20th percentile of RMS over the last 3 s (150 x 20 ms frames).
- * - Speech starts when `rms > max(350, floor * 2.5)` for 3 consecutive 20 ms frames.
- * - Speech ends after 900 ms below `max(floor * 1.6, gate * 0.6)`.
- * - Max utterance = 8 s. Rejects segments without upload if `peak < floor * 3` or if silence was
- *   never reached (`"noise"`). Trims to speech plus 200 ms padding on each end.
- * - Half-duplex while TTS plays (discards capture frames) + 500 ms post-TTS cooldown.
- * - Barge-in: if speech energy persists for 300 ms (15 consecutive 20 ms frames) during TTS,
- *   fires [onBargeIn] once per TTS turn.
+ * Phase 1b quiet-mic & barge-in calibration:
+ * - Start gate = `max(120, floor * 5.0)` (3 consecutive 20 ms frames).
+ * - Speech-frame threshold = `max(90, floor * 3.5)` with hysteresis (enter at gate, stay on
+ *   until below speech-frame threshold).
+ * - End of speech after `900 ms` below `max(floor * 1.8, 80)`.
+ * - Minimum speech ratio = `20%` (measured against the speech-frame threshold).
+ * - Minimum clip = `350 ms`. Noise-only rejection (`peak < floor * 4` or no silence end) kept.
+ * - Software gain normalization: scales peak to ~0.3 of full scale (`max 12x`, never clips)
+ *   before emitting PCM to Vosk / Groq / Gemini, and logs `gainApplied`.
+ * - Attempts hardware `AutomaticGainControl` and logs explicit availability/enabled state.
+ * - Barge-in ("Interrupt by voice", default OFF): measures playback-leak baseline during the
+ *   first `400 ms` of each reply, never triggers within the first `800 ms`, and requires energy
+ *   `> max(gate * 3.0, leakBaseline * 2.5)` for `600 ms` (30 consecutive 20 ms frames).
  */
 class ContinuousListener(context: Context) {
 
@@ -89,7 +95,11 @@ class ContinuousListener(context: Context) {
 
     private val running = AtomicBoolean(false)
     private val isTtsSpeaking = AtomicBoolean(false)
+    private val bargeInEnabled = AtomicBoolean(false)
     private val bargeInFiredForCurrentTts = AtomicBoolean(false)
+
+    @Volatile
+    private var ttsStartTimeMs: Long = 0L
 
     @Volatile
     private var postTtsCooldownUntilMs: Long = 0L
@@ -98,6 +108,11 @@ class ContinuousListener(context: Context) {
     val telemetry: StateFlow<VadTelemetry> = _telemetry.asStateFlow()
 
     fun isRunning(): Boolean = running.get()
+
+    fun setBargeInByVoiceEnabled(enabled: Boolean) {
+        bargeInEnabled.set(enabled)
+        Log.i(TAG, "Interrupt by voice (barge-in) enabled=$enabled")
+    }
 
     fun isInCaptureOrCooldown(): Boolean {
         return _telemetry.value.state == VadState.SPEECH ||
@@ -108,6 +123,7 @@ class ContinuousListener(context: Context) {
     fun setTtsPlaying(playing: Boolean, postCooldownMs: Long = POST_TTS_COOLDOWN_MS) {
         val wasPlaying = isTtsSpeaking.getAndSet(playing)
         if (playing) {
+            ttsStartTimeMs = System.currentTimeMillis()
             bargeInFiredForCurrentTts.set(false)
         } else if (wasPlaying) {
             postTtsCooldownUntilMs = System.currentTimeMillis() + postCooldownMs
@@ -145,7 +161,7 @@ class ContinuousListener(context: Context) {
                 onError("AudioRecord.getMinBufferSize failed ($minBufBytes)")
                 return@launch
             }
-            val bufferSize = maxOf(minBufBytes * 2, SAMPLE_RATE_HZ * BYTES_PER_SAMPLE) // ~1 s safety buffer
+            val bufferSize = maxOf(minBufBytes * 2, SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
 
             val recorder = try {
                 AudioRecord(
@@ -169,14 +185,20 @@ class ContinuousListener(context: Context) {
             }
 
             val sessionId = recorder.audioSessionId
-            val ns = attachNoiseSuppressor(sessionId)
-            val agc = attachAutomaticGainControl(sessionId)
-            val aec = attachEchoCanceler(sessionId)
+            val nsAvailable = NoiseSuppressor.isAvailable()
+            val agcAvailable = AutomaticGainControl.isAvailable()
+            val aecAvailable = AcousticEchoCanceler.isAvailable()
+
+            val ns = if (nsAvailable) attachNoiseSuppressor(sessionId) else null
+            val agc = if (agcAvailable) attachAutomaticGainControl(sessionId) else null
+            val aec = if (aecAvailable) attachEchoCanceler(sessionId) else null
 
             Log.i(
                 TAG,
                 "ContinuousListener open: VOICE_RECOGNITION 16kHz mono session=$sessionId " +
-                    "NS=${ns?.enabled == true} AGC=${agc?.enabled == true} AEC=${aec?.enabled == true}"
+                    "NS(avail=$nsAvailable,enabled=${ns?.enabled == true}) " +
+                    "AGC(avail=$agcAvailable,enabled=${agc?.enabled == true}) " +
+                    "AEC(avail=$aecAvailable,enabled=${aec?.enabled == true})"
             )
 
             try {
@@ -228,10 +250,12 @@ class ContinuousListener(context: Context) {
         val rmsWindow = DoubleRingBuffer(NOISE_FLOOR_WINDOW_FRAMES)
 
         var inSpeech = false
+        var hysteresisSpeechActive = false
         var speechConsecutiveFrames = 0
         var silenceConsecutiveFrames = 0
         var bargeInFrames = 0
         var totalSpeechFrames = 0
+        var hysteresisActiveFrames = 0
         var reachedSilenceCutoff = false
 
         var activeRmsSum = 0.0
@@ -239,10 +263,15 @@ class ContinuousListener(context: Context) {
         var peakRms = 0.0
         var lastEmitTelemetryMs = 0L
 
+        // Playback-leak baseline state (reset at each TTS start)
+        var lastSeenTtsStartMs = -1L
+        var leakBaselineSum = 0.0
+        var leakBaselineCount = 0
+        var leakBaselineRms = 0.0
+
         val speechPcm = ByteArrayOutputStream()
-        var pendingPreRoll: ShortArray? = null
+        val trailingSilenceBuffer = ByteArrayOutputStream()
         var trailingSilenceFrames = 0
-        var trailingSilenceBuffer = ByteArrayOutputStream()
 
         while (running.get()) {
             val readCount = recorder.read(frameBuf, 0, frameBuf.size)
@@ -263,34 +292,57 @@ class ContinuousListener(context: Context) {
                 rmsWindow.add(rms)
             }
             val floor = rmsWindow.percentile(NOISE_FLOOR_PERCENTILE).coerceAtLeast(1.0)
-            val gate = max(MIN_SPEECH_GATE_RMS, floor * START_FLOOR_MULTIPLIER)
-            val endThreshold = max(floor * END_FLOOR_MULTIPLIER, gate * END_GATE_RATIO)
+            val startGate = max(MIN_SPEECH_GATE_RMS, floor * START_FLOOR_MULTIPLIER)
+            val speechFrameThreshold = max(SPEECH_FRAME_MIN_RMS, floor * SPEECH_FRAME_FLOOR_MULTIPLIER)
+            val endThreshold = max(floor * END_FLOOR_MULTIPLIER, END_MIN_RMS)
 
             if (ttsActive) {
-                // Discard frames during TTS playback, but watch for 300 ms barge-in energy
                 if (inSpeech) {
                     inSpeech = false
+                    hysteresisSpeechActive = false
                     speechPcm.reset()
                     trailingSilenceBuffer.reset()
-                    pendingPreRoll = null
                 }
                 speechConsecutiveFrames = 0
                 silenceConsecutiveFrames = 0
                 preRoll.clear()
 
-                val bargeGate = max(BARGE_IN_MIN_RMS, gate)
-                if (rms > bargeGate) {
-                    bargeInFrames++
-                    if (bargeInFrames >= BARGE_IN_CONSECUTIVE_FRAMES &&
-                        bargeInFiredForCurrentTts.compareAndSet(false, true)
-                    ) {
-                        Log.i(TAG, "Barge-in detected rms=${rms.toInt()} gate=${bargeGate.toInt()} (${bargeInFrames * FRAME_MS}ms)")
-                        onBargeIn()
+                val curTtsStart = ttsStartTimeMs
+                if (curTtsStart != lastSeenTtsStartMs) {
+                    lastSeenTtsStartMs = curTtsStart
+                    leakBaselineSum = 0.0
+                    leakBaselineCount = 0
+                    leakBaselineRms = 0.0
+                    bargeInFrames = 0
+                }
+                val elapsed = (now - curTtsStart).coerceAtLeast(0L)
+                if (elapsed <= BARGE_IN_LEAK_WINDOW_MS) {
+                    leakBaselineSum += rms
+                    leakBaselineCount++
+                    leakBaselineRms = leakBaselineSum / leakBaselineCount
+                    bargeInFrames = 0
+                } else if (bargeInEnabled.get() && elapsed >= BARGE_IN_GUARD_MS) {
+                    val bargeGate = max(startGate * BARGE_IN_GATE_MULTIPLIER, leakBaselineRms * BARGE_IN_LEAK_MULTIPLIER)
+                    if (rms > bargeGate) {
+                        bargeInFrames++
+                        if (bargeInFrames >= BARGE_IN_CONSECUTIVE_FRAMES &&
+                            bargeInFiredForCurrentTts.compareAndSet(false, true)
+                        ) {
+                            Log.i(
+                                TAG,
+                                "Barge-in detected rms=${rms.toInt()} gate=${bargeGate.toInt()} " +
+                                    "leak=${leakBaselineRms.toInt()} elapsed=${elapsed}ms (${bargeInFrames * FRAME_MS}ms)"
+                            )
+                            onBargeIn()
+                        }
+                    } else {
+                        bargeInFrames = 0
                     }
                 } else {
                     bargeInFrames = 0
                 }
-                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.TTS_HALF_DUPLEX, floor, gate, rms)?.let {
+
+                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.TTS_HALF_DUPLEX, floor, startGate, rms)?.let {
                     lastEmitTelemetryMs = it
                 }
                 continue
@@ -301,14 +353,14 @@ class ContinuousListener(context: Context) {
             if (inCooldown) {
                 if (inSpeech) {
                     inSpeech = false
+                    hysteresisSpeechActive = false
                     speechPcm.reset()
                     trailingSilenceBuffer.reset()
-                    pendingPreRoll = null
                 }
                 speechConsecutiveFrames = 0
                 silenceConsecutiveFrames = 0
                 preRoll.clear()
-                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.POST_TTS_COOLDOWN, floor, gate, rms)?.let {
+                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.POST_TTS_COOLDOWN, floor, startGate, rms)?.let {
                     lastEmitTelemetryMs = it
                 }
                 continue
@@ -316,13 +368,15 @@ class ContinuousListener(context: Context) {
 
             if (!inSpeech) {
                 preRoll.write(frameBuf, readCount)
-                if (rms > gate) {
+                if (rms >= startGate) {
                     speechConsecutiveFrames++
                     if (speechConsecutiveFrames >= START_CONSECUTIVE_FRAMES) {
                         inSpeech = true
+                        hysteresisSpeechActive = true
                         speechConsecutiveFrames = 0
                         silenceConsecutiveFrames = 0
                         totalSpeechFrames = START_CONSECUTIVE_FRAMES
+                        hysteresisActiveFrames = START_CONSECUTIVE_FRAMES
                         reachedSilenceCutoff = false
                         peakRms = rms
                         activeRmsSum = rms
@@ -331,14 +385,13 @@ class ContinuousListener(context: Context) {
                         speechPcm.reset()
                         trailingSilenceBuffer.reset()
 
-                        // Keep 200 ms leading padding from the 500 ms pre-roll ring buffer
                         val preSnap = preRoll.drainTail(LEADING_PAD_SAMPLES)
-                        pendingPreRoll = preSnap
                         writeShortsLittleEndian(speechPcm, preSnap, preSnap.size)
                         writeShortsLittleEndian(speechPcm, frameBuf, readCount)
                         Log.i(
                             TAG,
-                            "VAD start rms=${rms.toInt()} floor=${floor.toInt()} gate=${gate.toInt()} " +
+                            "VAD start rms=${rms.toInt()} floor=${floor.toInt()} gate=${startGate.toInt()} " +
+                                "spThresh=${speechFrameThreshold.toInt()} endThresh=${endThreshold.toInt()} " +
                                 "leadPad=${preSnap.size}samples"
                         )
                     }
@@ -350,16 +403,27 @@ class ContinuousListener(context: Context) {
                     lastEmitTelemetryMs,
                     if (inSpeech) VadState.SPEECH else VadState.LISTENING,
                     floor,
-                    gate,
+                    startGate,
                     rms
                 )?.let { lastEmitTelemetryMs = it }
             } else {
                 totalSpeechFrames++
                 if (rms > peakRms) peakRms = rms
-                if (rms > endThreshold) {
+
+                // Hysteresis speech-frame tracking: enter at startGate, stay on until below speechFrameThreshold
+                hysteresisSpeechActive = if (hysteresisSpeechActive) {
+                    rms >= speechFrameThreshold
+                } else {
+                    rms >= startGate
+                }
+                if (hysteresisSpeechActive) {
+                    hysteresisActiveFrames++
                     activeRmsSum += rms
                     activeRmsCount++
-                    // Flush any accumulated brief pause back into speechPcm
+                }
+
+                // End-of-speech silence detection against max(floor * 1.8, 80)
+                if (rms >= endThreshold) {
                     if (trailingSilenceBuffer.size() > 0) {
                         speechPcm.write(trailingSilenceBuffer.toByteArray())
                         trailingSilenceBuffer.reset()
@@ -369,7 +433,6 @@ class ContinuousListener(context: Context) {
                     silenceConsecutiveFrames = 0
                 } else {
                     silenceConsecutiveFrames++
-                    // Keep up to 200 ms trailing padding
                     if (trailingSilenceFrames < TRAILING_PAD_FRAMES) {
                         writeShortsLittleEndian(trailingSilenceBuffer, frameBuf, readCount)
                         trailingSilenceFrames++
@@ -379,31 +442,31 @@ class ContinuousListener(context: Context) {
                 val reachedMax = totalSpeechFrames >= MAX_UTTERANCE_FRAMES
                 val reachedSilence = silenceConsecutiveFrames >= END_SILENCE_FRAMES
 
-                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.SPEECH, floor, gate, rms)?.let {
+                emitTelemetryIfDue(now, lastEmitTelemetryMs, VadState.SPEECH, floor, startGate, rms)?.let {
                     lastEmitTelemetryMs = it
                 }
 
                 if (reachedSilence || reachedMax) {
                     reachedSilenceCutoff = reachedSilence
-                    // Append up to 200 ms trailing silence padding
                     if (trailingSilenceBuffer.size() > 0) {
                         speechPcm.write(trailingSilenceBuffer.toByteArray())
                         trailingSilenceBuffer.reset()
                     }
-                    val pcmBytes = speechPcm.toByteArray()
-                    val durationMs = (pcmBytes.size.toLong() * 1000L) / (SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
+                    val rawPcmBytes = speechPcm.toByteArray()
+                    val durationMs = (rawPcmBytes.size.toLong() * 1000L) / (SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
                     val meanRms = if (activeRmsCount > 0) activeRmsSum / activeRmsCount else 0.0
                     val speechFrameRatio = if (totalSpeechFrames > 0) {
-                        activeRmsCount.toDouble() / totalSpeechFrames.toDouble()
+                        hysteresisActiveFrames.toDouble() / totalSpeechFrames.toDouble()
                     } else 0.0
 
                     // Reset capture state immediately before emitting
                     inSpeech = false
+                    hysteresisSpeechActive = false
                     speechConsecutiveFrames = 0
                     silenceConsecutiveFrames = 0
                     totalSpeechFrames = 0
+                    hysteresisActiveFrames = 0
                     trailingSilenceFrames = 0
-                    pendingPreRoll = null
                     speechPcm.reset()
                     preRoll.clear()
 
@@ -414,7 +477,7 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate,
+                            speechGate = startGate,
                             speechFrameRatio = speechFrameRatio
                         )
                         durationMs < MIN_UTTERANCE_MS -> CapturedUtterance.Rejected(
@@ -423,7 +486,7 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate,
+                            speechGate = startGate,
                             speechFrameRatio = speechFrameRatio
                         )
                         speechFrameRatio < MIN_SPEECH_FRAME_RATIO -> CapturedUtterance.Rejected(
@@ -432,7 +495,7 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate,
+                            speechGate = startGate,
                             speechFrameRatio = speechFrameRatio
                         )
                         peakRms < floor * REJECT_PEAK_FLOOR_MULTIPLIER -> CapturedUtterance.Rejected(
@@ -441,31 +504,37 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate,
+                            speechGate = startGate,
                             speechFrameRatio = speechFrameRatio
                         )
-                        else -> CapturedUtterance.Ready(
-                            pcmBytes = pcmBytes,
-                            durationMs = durationMs,
-                            peakRms = peakRms,
-                            meanRms = meanRms,
-                            noiseFloor = floor,
-                            speechGate = gate,
-                            speechFrameRatio = speechFrameRatio
-                        )
+                        else -> {
+                            val normalized = normalizeSoftwareGain(rawPcmBytes)
+                            CapturedUtterance.Ready(
+                                pcmBytes = normalized.pcmBytes,
+                                durationMs = durationMs,
+                                peakRms = peakRms,
+                                meanRms = meanRms,
+                                noiseFloor = floor,
+                                speechGate = startGate,
+                                speechFrameRatio = speechFrameRatio,
+                                gainApplied = normalized.gainApplied
+                            )
+                        }
                     }
 
                     when (utterance) {
                         is CapturedUtterance.Ready -> Log.i(
                             TAG,
                             "VAD end READY dur=${durationMs}ms speech=${(speechFrameRatio * 100).toInt()}% " +
-                                "peak=${peakRms.toInt()} mean=${meanRms.toInt()} floor=${floor.toInt()} gate=${gate.toInt()}"
+                                "peak=${peakRms.toInt()} mean=${meanRms.toInt()} floor=${floor.toInt()} " +
+                                "gate=${startGate.toInt()} spThresh=${speechFrameThreshold.toInt()} " +
+                                "gain=${"%.2f".format(Locale.US, utterance.gainApplied)}x"
                         )
                         is CapturedUtterance.Rejected -> Log.i(
                             TAG,
                             "VAD end REJECTED (${utterance.reason}) dur=${durationMs}ms " +
                                 "speech=${(speechFrameRatio * 100).toInt()}% peak=${peakRms.toInt()} " +
-                                "floor=${floor.toInt()} gate=${gate.toInt()}"
+                                "floor=${floor.toInt()} gate=${startGate.toInt()} spThresh=${speechFrameThreshold.toInt()}"
                         )
                     }
                     onUtterance(utterance)
@@ -495,7 +564,6 @@ class ContinuousListener(context: Context) {
     }
 
     private fun attachNoiseSuppressor(audioSessionId: Int): NoiseSuppressor? {
-        if (!NoiseSuppressor.isAvailable()) return null
         return runCatching {
             NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
         }.onFailure {
@@ -504,7 +572,6 @@ class ContinuousListener(context: Context) {
     }
 
     private fun attachAutomaticGainControl(audioSessionId: Int): AutomaticGainControl? {
-        if (!AutomaticGainControl.isAvailable()) return null
         return runCatching {
             AutomaticGainControl.create(audioSessionId)?.apply { enabled = true }
         }.onFailure {
@@ -513,7 +580,6 @@ class ContinuousListener(context: Context) {
     }
 
     private fun attachEchoCanceler(audioSessionId: Int): AcousticEchoCanceler? {
-        if (!AcousticEchoCanceler.isAvailable()) return null
         return runCatching {
             AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
         }.onFailure {
@@ -551,6 +617,11 @@ class ContinuousListener(context: Context) {
         }
         out.write(bytes)
     }
+
+    data class GainResult(
+        val pcmBytes: ByteArray,
+        val gainApplied: Double
+    )
 
     private class ShortRingBuffer(private val capacity: Int) {
         private val data = ShortArray(capacity)
@@ -613,34 +684,79 @@ class ContinuousListener(context: Context) {
         const val FRAME_MS = 20
         const val FRAME_SAMPLES = SAMPLE_RATE_HZ * FRAME_MS / 1000 // 320 samples (20 ms)
         private const val PRE_ROLL_MS = 500
-        private const val PRE_ROLL_SAMPLES = SAMPLE_RATE_HZ * PRE_ROLL_MS / 1000 // 8000 samples (500 ms)
+        private const val PRE_ROLL_SAMPLES = SAMPLE_RATE_HZ * PRE_ROLL_MS / 1000
         private const val LEADING_PAD_MS = 200
-        private const val LEADING_PAD_SAMPLES = SAMPLE_RATE_HZ * LEADING_PAD_MS / 1000 // 3200 samples
+        private const val LEADING_PAD_SAMPLES = SAMPLE_RATE_HZ * LEADING_PAD_MS / 1000
         private const val TRAILING_PAD_MS = 200
-        private const val TRAILING_PAD_FRAMES = TRAILING_PAD_MS / FRAME_MS // 10 frames
+        private const val TRAILING_PAD_FRAMES = TRAILING_PAD_MS / FRAME_MS
 
         private const val NOISE_FLOOR_WINDOW_MS = 3_000
-        private const val NOISE_FLOOR_WINDOW_FRAMES = NOISE_FLOOR_WINDOW_MS / FRAME_MS // 150 frames
+        private const val NOISE_FLOOR_WINDOW_FRAMES = NOISE_FLOOR_WINDOW_MS / FRAME_MS
         private const val NOISE_FLOOR_PERCENTILE = 0.20
 
-        const val MIN_SPEECH_GATE_RMS = 350.0
-        private const val START_FLOOR_MULTIPLIER = 2.5
-        private const val END_FLOOR_MULTIPLIER = 1.6
-        private const val END_GATE_RATIO = 0.6
+        // Phase 1b quiet-mic VAD calibration
+        const val MIN_SPEECH_GATE_RMS = 120.0
+        private const val START_FLOOR_MULTIPLIER = 5.0
+        private const val SPEECH_FRAME_MIN_RMS = 90.0
+        private const val SPEECH_FRAME_FLOOR_MULTIPLIER = 3.5
+        private const val END_FLOOR_MULTIPLIER = 1.8
+        private const val END_MIN_RMS = 80.0
         private const val REJECT_PEAK_FLOOR_MULTIPLIER = 4.0
-        private const val MIN_SPEECH_FRAME_RATIO = 0.35
+        private const val MIN_SPEECH_FRAME_RATIO = 0.20
 
         private const val START_CONSECUTIVE_FRAMES = 3 // 60 ms
         private const val END_SILENCE_MS = 900
         private const val END_SILENCE_FRAMES = END_SILENCE_MS / FRAME_MS // 45 frames
         private const val MAX_UTTERANCE_MS = 8_000
         private const val MAX_UTTERANCE_FRAMES = MAX_UTTERANCE_MS / FRAME_MS // 400 frames
-        private const val MIN_UTTERANCE_MS = 700L
+        private const val MIN_UTTERANCE_MS = 350L
 
         const val POST_TTS_COOLDOWN_MS = 500L
-        private const val BARGE_IN_MS = 300
-        private const val BARGE_IN_CONSECUTIVE_FRAMES = BARGE_IN_MS / FRAME_MS // 15 frames
-        private const val BARGE_IN_MIN_RMS = 420.0
+
+        // Phase 1b leak-calibrated barge-in
+        private const val BARGE_IN_LEAK_WINDOW_MS = 400L
+        private const val BARGE_IN_GUARD_MS = 800L
+        private const val BARGE_IN_MS = 600
+        private const val BARGE_IN_CONSECUTIVE_FRAMES = BARGE_IN_MS / FRAME_MS // 30 frames
+        private const val BARGE_IN_GATE_MULTIPLIER = 3.0
+        private const val BARGE_IN_LEAK_MULTIPLIER = 2.5
+
+        private const val SOFTWARE_GAIN_TARGET_PEAK = Short.MAX_VALUE * 0.30 // ~9830
+        private const val SOFTWARE_GAIN_MAX = 12.0
         private const val TELEMETRY_INTERVAL_MS = 250L
+
+        /**
+         * Scales 16-bit little-endian mono PCM so its peak reaches ~0.3 of full scale,
+         * capping gain at 12x and clamping to [-32767, 32767] so it never clips.
+         */
+        fun normalizeSoftwareGain(pcmBytes: ByteArray): GainResult {
+            val sampleCount = pcmBytes.size / 2
+            if (sampleCount <= 0) return GainResult(pcmBytes, 1.0)
+
+            var maxAbs = 0
+            for (i in 0 until sampleCount) {
+                val lo = pcmBytes[i * 2].toInt() and 0xFF
+                val hi = pcmBytes[i * 2 + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val a = abs(sample)
+                if (a > maxAbs) maxAbs = a
+            }
+            if (maxAbs <= 0) return GainResult(pcmBytes, 1.0)
+
+            val rawGain = SOFTWARE_GAIN_TARGET_PEAK / maxAbs.toDouble()
+            val gain = rawGain.coerceIn(1.0, SOFTWARE_GAIN_MAX)
+            if (gain <= 1.01) return GainResult(pcmBytes, 1.0)
+
+            val out = ByteArray(pcmBytes.size)
+            for (i in 0 until sampleCount) {
+                val lo = pcmBytes[i * 2].toInt() and 0xFF
+                val hi = pcmBytes[i * 2 + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val scaled = (sample * gain).roundToInt().coerceIn(-32767, 32767)
+                out[i * 2] = (scaled and 0xFF).toByte()
+                out[i * 2 + 1] = ((scaled ushr 8) and 0xFF).toByte()
+            }
+            return GainResult(out, gain)
+        }
     }
 }

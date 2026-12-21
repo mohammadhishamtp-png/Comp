@@ -32,15 +32,24 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+data class SpeechifyVoice(
+    val id: String,
+    val displayName: String,
+    val locale: String
+)
+
 /**
  * Unified TTS router driven by [SecurePrefsManager.DEFAULT_TTS_AUTO_ORDER]:
  *   `sonnx -> Android TTS (scored, non-espeak en-IN / ml-IN) -> Custom HTTP (only if endpoint set) -> Speechify (OFF by default)`
  *
- * Guarantees:
- * - In Auto mode, any engine that returns empty audio, throws an error, or fails to start audio
- *   within 3 seconds (`AUTO_ENGINE_TIMEOUT_MS`) immediately falls through to the next engine.
- * - Always releases AudioFocus when cancelling/switching turns so the mic is never left blocked.
- * - Logs routing, errors, and timeouts under tag `KairosTTS`.
+ * Phase 1b guarantees:
+ * - Traceable `stopSpeaking(reason, caller)` logs every stop under `KairosTTS`.
+ * - Logs `"TTS done engine=... played=Xms expected=Yms"` or `"TTS CUT reason=... played=Xms expected=Yms"`.
+ * - Transient audio focus pauses / ducks and resumes (4 s window); only permanent loss stops speech.
+ * - Non-Latin / non-Malayalam script safety skips English `sonnx` and routes to Android TTS.
+ * - Auto-mode 3 s timeout applies ONLY to first audio of chunk 0 while cold; warm engine uses NO timeout.
+ * - Mid-reply failure hands remaining text cleanly to the next engine (Android TTS).
+ * - Exposes `fetchSpeechifyVoices(apiKey)` calling `GET /v1/voices`.
  */
 class TtsManager(
     context: Context,
@@ -61,6 +70,21 @@ class TtsManager(
 
     @Volatile
     private var activeTimeoutRunnable: Runnable? = null
+
+    @Volatile
+    private var activeEngineLabel: String = "none"
+
+    @Volatile
+    private var activePlaybackStartMs: Long = 0L
+
+    @Volatile
+    private var activeExpectedDurationMs: Long = 0L
+
+    @Volatile
+    private var activeMediaStarted: Boolean = false
+
+    @Volatile
+    private var activePausedByFocus: Boolean = false
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -95,9 +119,57 @@ class TtsManager(
     }
 
     /**
-     * Runs the configured TTS chain with bilingual segment routing for `sonnx` / Android TTS.
-     * In Auto mode, enforces a 3s timeout before first audio per engine and always falls through.
+     * Fetches the available Speechify voices via `GET /v1/voices`.
+     * Returns full redacted API error text on failure so Settings can display it wrapped.
      */
+    suspend fun fetchSpeechifyVoices(apiKey: String): Result<List<SpeechifyVoice>> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a Speechify API key first."))
+        }
+        if (!isNetworkAvailable()) {
+            return@withContext Result.failure(IOException("Device is offline."))
+        }
+        val request = Request.Builder()
+            .url(SPEECHIFY_VOICES_ENDPOINT)
+            .addHeader("Authorization", "Bearer $cleanKey")
+            .addHeader("Accept", "application/json")
+            .get()
+            .build()
+
+        runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val safeDetail = extractReadableError(rawBody, cleanKey)
+                    Log.w(TAG, "Speechify GET /v1/voices HTTP ${response.code}: $safeDetail")
+                    throw IOException("Speechify GET /v1/voices HTTP ${response.code}: $safeDetail")
+                }
+                val parsedRoot = JsonParser.parseString(rawBody)
+                val voicesArray = when {
+                    parsedRoot.isJsonObject -> parsedRoot.asJsonObject.getAsJsonArray("voices")
+                    parsedRoot.isJsonArray -> parsedRoot.asJsonArray
+                    else -> null
+                } ?: throw IOException("Speechify /v1/voices returned unexpected JSON.")
+
+                val list = mutableListOf<SpeechifyVoice>()
+                for (elem in voicesArray) {
+                    if (!elem.isJsonObject) continue
+                    val obj = elem.asJsonObject
+                    val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    if (id.isBlank()) continue
+                    val displayName = obj.get("display_name")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                        ?.ifBlank { null }
+                        ?: obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.ifBlank { null }
+                        ?: id
+                    val locale = obj.get("locale")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    list.add(SpeechifyVoice(id = id, displayName = displayName, locale = locale))
+                }
+                list.sortedWith(compareBy({ !it.locale.startsWith("en", ignoreCase = true) }, { it.displayName.lowercase(Locale.US) }))
+            }
+        }
+    }
+
     fun speakCloudOrFallback(
         rawText: String,
         forceLocal: Boolean = false,
@@ -126,7 +198,7 @@ class TtsManager(
 
         val myGen = requestGeneration.incrementAndGet()
         activeTurnId = turnId
-        stopInternalOnly()
+        stopInternalOnly(reason = "new_turn", caller = "TtsManager.speakCloudOrFallback")
         tryEngineAtIndex(
             chain = chain,
             index = 0,
@@ -141,10 +213,6 @@ class TtsManager(
         )
     }
 
-    /**
-     * Tests ONE specific TTS engine without falling back to another engine,
-     * used by the Settings `"Test voice"` buttons.
-     */
     fun testEngine(
         engineMode: String,
         onAndroidTest: (sampleText: String, callback: (Boolean, String) -> Unit) -> Unit,
@@ -154,7 +222,7 @@ class TtsManager(
         val myGen = requestGeneration.incrementAndGet()
         val testTurnId = -myGen
         activeTurnId = testTurnId
-        stopInternalOnly()
+        stopInternalOnly(reason = "engine_test", caller = "TtsManager.testEngine")
 
         when (engineMode) {
             SecurePrefsManager.TTS_ENGINE_SONNX -> {
@@ -164,7 +232,7 @@ class TtsManager(
                     onResult(false, "FAIL: ${status.summary}")
                     return
                 }
-                audioFocusCoordinator.requestPlaybackFocus(testTurnId) { stopSpeaking() }
+                audioFocusCoordinator.requestPlaybackFocus(testTurnId, buildFocusCallbacks(myGen, "sonnx_test"))
                 sherpaTtsEngine.speak(
                     text = sampleText,
                     preferMalayalam = false,
@@ -222,7 +290,7 @@ class TtsManager(
                     return
                 }
                 if (voiceId.isBlank()) {
-                    onResult(false, "FAIL: Speechify Voice ID is required (prevents HTTP 400).")
+                    onResult(false, "FAIL: Speechify Voice ID is required (use Load voices or enter an ID).")
                     return
                 }
                 if (!isNetworkAvailable()) {
@@ -248,6 +316,43 @@ class TtsManager(
             }
 
             else -> onResult(false, "FAIL: Unknown engine $engineMode")
+        }
+    }
+
+    private fun buildFocusCallbacks(generation: Long, engineTag: String): AudioFocusCoordinator.FocusCallbacks {
+        return object : AudioFocusCoordinator.FocusCallbacks {
+            override fun onPermanentLoss() {
+                if (generation == requestGeneration.get()) {
+                    stopSpeaking(reason = "permanent_audio_focus_loss", caller = "TtsManager.$engineTag")
+                }
+            }
+
+            override fun onPauseTransient() {
+                if (generation != requestGeneration.get()) return
+                activePausedByFocus = true
+                sherpaTtsEngine.pausePlayback()
+                mediaPlayer?.let { mp ->
+                    runCatching { if (mp.isPlaying) mp.pause() }
+                }
+            }
+
+            override fun onDuck(ducked: Boolean) {
+                if (generation != requestGeneration.get()) return
+                sherpaTtsEngine.setDucked(ducked)
+                mediaPlayer?.let { mp ->
+                    val vol = if (ducked) DUCK_VOLUME else 1.0f
+                    runCatching { mp.setVolume(vol, vol) }
+                }
+            }
+
+            override fun onResumeFromTransient() {
+                if (generation != requestGeneration.get()) return
+                activePausedByFocus = false
+                sherpaTtsEngine.resumePlayback()
+                mediaPlayer?.let { mp ->
+                    runCatching { if (!mp.isPlaying) mp.start() }
+                }
+            }
         }
     }
 
@@ -294,8 +399,8 @@ class TtsManager(
         val runnable = Runnable {
             if (generation != requestGeneration.get()) return@Runnable
             if (!settled.compareAndSet(false, true)) return@Runnable
-            Log.w(TAG, "$engineName timed out after ${AUTO_ENGINE_TIMEOUT_MS}ms in Auto mode — falling through immediately")
-            sherpaTtsEngine.stopSpeaking()
+            Log.w(TAG, "$engineName timed out before first audio after ${AUTO_ENGINE_TIMEOUT_MS}ms — falling through immediately")
+            sherpaTtsEngine.stopSpeaking(reason = "cold_first_audio_timeout", caller = "TtsManager.armAutoTimeout")
             activeCloudJob?.cancel()
             activeCloudJob = null
             releaseMediaPlayerSafely()
@@ -323,7 +428,6 @@ class TtsManager(
 
         val engine = chain.getOrNull(index)
         if (engine == null) {
-            // Exhausted entire chain: release focus and finish turn cleanly (never leave silent hang)
             Log.w(TAG, "All TTS engines exhausted for turnId=$turnId — invoking onFallbackLocal Android TTS last-resort")
             audioFocusCoordinator.abandonAll()
             mainHandler.post { onFallbackLocal(cleaned) }
@@ -352,25 +456,30 @@ class TtsManager(
 
         when (engine) {
             SecurePrefsManager.TTS_ENGINE_SONNX -> {
-                val segments = BilingualTextSplitter.split(cleaned)
+                // Script safety: never send non-Latin / non-Malayalam scripts to English sonnx voice
+                if (!BilingualTextSplitter.isLatinOrMalayalamScriptOnly(cleaned)) {
+                    Log.w(TAG, "Skipping sonnx: reply contains non-Latin/non-Malayalam script; falling back to Android TTS")
+                    next("unsupported script for sonnx")
+                    return
+                }
+                val segments = BilingualTextSplitter.splitSentenceChunks(cleaned, maxWords = 12)
                 if (!sherpaTtsEngine.hasAnyReadyModel() || segments.isEmpty()) {
                     Log.i(TAG, "Skipping sonnx: ${sherpaTtsEngine.statusSummary()}")
                     next("sonnx unavailable")
                     return
                 }
-                if (isAutoMode && !sherpaTtsEngine.isAnyWarm()) {
+                val isWarm = sherpaTtsEngine.isAnyWarm()
+                if (isAutoMode && !isWarm) {
                     Log.i(TAG, "sonnx cold — warming in background and using next engine immediately")
                     sherpaTtsEngine.warmUpAsync()
                     next("sonnx warming (cold)")
                     return
                 }
-                Log.i(TAG, "TTS engine chosen: sonnx bilingual (${segments.size} segments, warm=${sherpaTtsEngine.isAnyWarm()})")
-                audioFocusCoordinator.requestPlaybackFocus(turnId) {
-                    if (generation == requestGeneration.get()) {
-                        stopSpeaking()
-                    }
-                }
-                if (isAutoMode && !sherpaTtsEngine.isAnyWarm()) {
+                activeEngineLabel = "sonnx"
+                Log.i(TAG, "TTS engine chosen: sonnx streaming (${segments.size} chunks, warm=$isWarm)")
+                audioFocusCoordinator.requestPlaybackFocus(turnId, buildFocusCallbacks(generation, "sonnx"))
+                // 3 s timeout applies ONLY to first audio of first chunk while cold; warm engine uses NO timeout.
+                if (isAutoMode && !isWarm) {
                     armAutoTimeout("sonnx", generation, settled) { reason -> next(reason) }
                 }
                 val segFallback: (BilingualTextSplitter.ScriptSegment, () -> Unit) -> Unit =
@@ -383,6 +492,15 @@ class TtsManager(
                         if (settled.compareAndSet(false, true)) {
                             cancelActiveTimeout()
                             JarvisAgentBus.updateState { it.copy(lastTtsEngine = "sonnx") }
+                        }
+                    },
+                    onMidReplyFallback = { remainingText ->
+                        cancelActiveTimeout()
+                        audioFocusCoordinator.abandonAll()
+                        if (generation == requestGeneration.get()) {
+                            Log.w(TAG, "Mid-reply handoff from sonnx -> Android TTS (${remainingText.length} chars left)")
+                            JarvisAgentBus.updateState { it.copy(lastTtsEngine = "android") }
+                            mainHandler.post { onFallbackLocal(remainingText) }
                         }
                     },
                     onFailedBeforeAudio = { reason ->
@@ -412,6 +530,7 @@ class TtsManager(
                     next("custom http unavailable")
                     return
                 }
+                activeEngineLabel = "custom_http"
                 Log.i(TAG, "TTS engine chosen: Custom HTTP lang=$languageCode")
                 if (isAutoMode) {
                     armAutoTimeout("CustomHTTP", generation, settled) { reason -> next(reason) }
@@ -455,6 +574,7 @@ class TtsManager(
                 }
                 val rawEndpoint = prefs.speechifyEndpoint ?: SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT
                 val normalizedEndpoint = normalizeSpeechifyEndpoint(rawEndpoint)
+                activeEngineLabel = "speechify"
                 Log.i(TAG, "TTS engine chosen: Speechify endpoint=$normalizedEndpoint lang=$languageCode")
                 if (isAutoMode) {
                     armAutoTimeout("Speechify", generation, settled) { reason -> next(reason) }
@@ -489,6 +609,7 @@ class TtsManager(
             }
 
             else -> {
+                activeEngineLabel = "android"
                 Log.i(TAG, "TTS engine chosen: Android TTS (lang=$languageCode, turnId=$turnId)")
                 JarvisAgentBus.updateState { it.copy(lastTtsEngine = "android") }
                 mainHandler.post { onFallbackLocal(cleaned) }
@@ -533,7 +654,7 @@ class TtsManager(
                         else -> fetchAndCacheAudio(engineName, endpoint, apiKey, languageCode, cleaned, voiceId, cacheKey)
                     }
                 }.onFailure { err ->
-                    lastError = (err.message ?: err.javaClass.simpleName).take(140)
+                    lastError = (err.message ?: err.javaClass.simpleName).take(1000)
                     Log.w(TAG, "$engineName synthesis failed: $lastError")
                 }.getOrNull()
             }
@@ -547,6 +668,7 @@ class TtsManager(
             }
 
             val started = playAudioFile(
+                engineName = engineName,
                 file = cachedOrFetched,
                 generation = generation,
                 turnId = turnId,
@@ -566,16 +688,23 @@ class TtsManager(
         }
     }
 
-    fun stopSpeaking() {
+    fun stopSpeaking(reason: String = "unspecified", caller: String = "unknown") {
+        Log.d(TAG, "TtsManager.stopSpeaking reason=$reason caller=$caller")
         requestGeneration.incrementAndGet()
-        stopInternalOnly()
+        stopInternalOnly(reason = reason, caller = caller)
     }
 
-    private fun stopInternalOnly() {
+    private fun stopInternalOnly(reason: String, caller: String) {
+        if (activeMediaStarted) {
+            val played = (System.currentTimeMillis() - activePlaybackStartMs).coerceAtLeast(0L)
+            Log.w(TAG, "TTS CUT reason=$reason caller=$caller engine=$activeEngineLabel played=${played}ms expected=${activeExpectedDurationMs}ms")
+        }
+        activeMediaStarted = false
+        activePausedByFocus = false
         cancelActiveTimeout()
         activeCloudJob?.cancel()
         activeCloudJob = null
-        sherpaTtsEngine.stopSpeaking()
+        sherpaTtsEngine.stopSpeaking(reason = reason, caller = caller)
         releaseMediaPlayerSafely()
         audioFocusCoordinator.abandonAll()
     }
@@ -589,6 +718,7 @@ class TtsManager(
     }
 
     private fun playAudioFile(
+        engineName: String,
         file: File,
         generation: Long,
         turnId: Long,
@@ -598,17 +728,18 @@ class TtsManager(
     ): Boolean {
         return try {
             releaseMediaPlayerSafely()
-            val focusGranted = audioFocusCoordinator.requestPlaybackFocus(turnId) {
-                if (generation == requestGeneration.get()) {
-                    releaseMediaPlayerSafely()
-                }
-            }
-            Log.i(TAG, "AudioFocus request for MediaPlayer turnId=$turnId granted=$focusGranted")
+            val focusGranted = audioFocusCoordinator.requestPlaybackFocus(turnId, buildFocusCallbacks(generation, engineName))
+            Log.i(TAG, "AudioFocus request for MediaPlayer ($engineName) turnId=$turnId granted=$focusGranted")
 
             val mp = MediaPlayer().apply {
                 setAudioAttributes(audioFocusCoordinator.speechAudioAttributes)
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
+                    val playedMs = if (activePlaybackStartMs > 0L) (System.currentTimeMillis() - activePlaybackStartMs).coerceAtLeast(0L) else 0L
+                    val expectedMs = activeExpectedDurationMs
+                    activeMediaStarted = false
+                    activePausedByFocus = false
+                    Log.i(TAG, "TTS done engine=$engineName played=${playedMs}ms expected=${expectedMs}ms")
                     releaseMediaPlayerSafely()
                     audioFocusCoordinator.abandonAll()
                     if (generation == requestGeneration.get()) {
@@ -617,6 +748,8 @@ class TtsManager(
                     }
                 }
                 setOnErrorListener { _, what, extra ->
+                    activeMediaStarted = false
+                    activePausedByFocus = false
                     releaseMediaPlayerSafely()
                     audioFocusCoordinator.abandonAll()
                     if (generation == requestGeneration.get()) {
@@ -625,12 +758,17 @@ class TtsManager(
                     true
                 }
                 prepare()
+                activeExpectedDurationMs = runCatching { duration.toLong().coerceAtLeast(0L) }.getOrDefault(0L)
+                activePlaybackStartMs = System.currentTimeMillis()
+                activeMediaStarted = true
+                activeEngineLabel = engineName
                 start()
             }
             mediaPlayer = mp
             onStarted?.invoke()
             true
         } catch (t: Throwable) {
+            activeMediaStarted = false
             Log.w(TAG, "MediaPlayer prepare/start failed: ${t.message}")
             releaseMediaPlayerSafely()
             audioFocusCoordinator.abandonAll()
@@ -828,7 +966,7 @@ class TtsManager(
     }
 
     fun release() {
-        stopSpeaking()
+        stopSpeaking(reason = "manager_release", caller = "TtsManager.release")
         sherpaTtsEngine.release()
         scope.cancel()
     }
@@ -840,6 +978,8 @@ class TtsManager(
         private const val MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000L
         private const val MIN_AUDIO_BYTES = 128
         private const val AUTO_ENGINE_TIMEOUT_MS = 3_000L
+        private const val DUCK_VOLUME = 0.25f
+        const val SPEECHIFY_VOICES_ENDPOINT = "https://api.speechify.ai/v1/voices"
 
         private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```")
         private val INLINE_JSON_REGEX = Regex("\\{\\s*\"[a-zA-Z0-9_]+\"\\s*:[\\s\\S]*?\\}")

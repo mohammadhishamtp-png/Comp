@@ -10,6 +10,7 @@ import com.adhdcompanion.focus.data.ai.RateLimitDecision
 import com.adhdcompanion.focus.data.ai.RateLimitManager
 import com.adhdcompanion.focus.data.ai.RateLimitedProvider
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
+import com.adhdcompanion.focus.tts.BilingualTextSplitter
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -33,16 +34,21 @@ data class SttDiagnostics(
     val meanRms: Double,
     val rmsGateThreshold: Double,
     val gateReason: String,
-    val whisperLang: String = "auto",
+    val whisperLang: String = "en",
+    val detectedLanguage: String = "",
+    val retriedWithEn: Boolean = false,
+    val gainApplied: Double = 1.0,
     val promptUsed: String = "",
     val noiseFloor: Double = 0.0,
     val rateLimitState: String = ""
 ) {
     fun toDebugSummary(): String {
-        val rawDisplay = if (sttRaw.isBlank()) "<empty>" else sttRaw.replace('\n', ' ').trim().take(60)
+        val rawDisplay = if (sttRaw.isBlank()) "<empty>" else sttRaw.replace('\n', ' ').trim().take(80)
         val promptDisplay = if (promptUsed.isBlank()) "<none>" else promptUsed
         val rl = if (rateLimitState.isBlank()) "" else " | $rateLimitState"
-        return "STT raw=\"$rawDisplay\" | lang=$whisperLang | prompt=\"$promptDisplay\" | " +
+        val det = detectedLanguage.ifBlank { "?" }
+        return "STT raw=\"$rawDisplay\" | reqLang=$whisperLang detLang=$det retryEn=$retriedWithEn " +
+            "gain=${"%.2f".format(Locale.US, gainApplied)}x | prompt=\"$promptDisplay\" | " +
             "dur=${durationMs}ms | peak=${peakRms.toInt()} | floor=${noiseFloor.toInt()} | " +
             "gate=${rmsGateThreshold.toInt()} | mean=${meanRms.toInt()} | $gateReason$rl"
     }
@@ -52,9 +58,20 @@ sealed interface WhisperResult {
     data class Transcript(
         val text: String,
         val whisperLangHint: String?,
+        val detectedLanguage: String,
+        val retriedWithEn: Boolean,
+        val gainApplied: Double,
         val fallbackLocale: String,
         val meanRms: Double,
         val durationMs: Long,
+        val diagnostics: SttDiagnostics
+    ) : WhisperResult
+
+    data class RejectedLanguage(
+        val rawText: String,
+        val detectedLanguage: String,
+        val retriedWithEn: Boolean,
+        val gainApplied: Double,
         val diagnostics: SttDiagnostics
     ) : WhisperResult
 
@@ -85,12 +102,13 @@ sealed interface WhisperResult {
 /**
  * Groq Whisper (`whisper-large-v3-turbo`) uploader paired with [ContinuousListener].
  *
- * Phase 1 guarantees:
- * - Never opens or restarts `AudioRecord` per turn; receives trimmed PCM from [ContinuousListener].
- * - Sends NO prompt; sends only the configured `language` param (`en`, `ml`, or omitted for `auto`).
- * - Retains prompt-echo and hallucination filters.
- * - Enforces [RateLimitManager] (min 2 s spacing, Retry-After / exponential 30–120 s backoff, hourly counter).
- * - Deletes temporary WAV files immediately in `finally`.
+ * Phase 1b language-lock guarantees:
+ * - Requests `response_format=verbose_json` and `temperature=0`.
+ * - Reads the detected `"language"` field. In Auto mode, accepts ONLY `en` and `ml`.
+ * - If another language is detected in Auto mode (e.g. Italian), retries ONCE with `language=en`.
+ * - If the retried transcript is still not plausible English or Malayalam, returns
+ *   [WhisperResult.RejectedLanguage] so the service drops it and asks "Say that again."
+ * - Logs raw transcript, detected language, retry status, and software gain applied.
  */
 class GroqWhisperTranscriber(
     context: Context,
@@ -113,10 +131,6 @@ class GroqWhisperTranscriber(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    /**
-     * Uploads a trimmed 16 kHz mono 16-bit PCM utterance captured by [ContinuousListener]
-     * to Groq Whisper with NO prompt and settings-driven `language`.
-     */
     suspend fun transcribePcm(
         pcmBytes: ByteArray,
         durationMs: Long,
@@ -124,6 +138,7 @@ class GroqWhisperTranscriber(
         meanRms: Double,
         noiseFloor: Double,
         speechGate: Double,
+        gainApplied: Double = 1.0,
         installedAppLabels: List<String> = emptyList()
     ): WhisperResult = withContext(Dispatchers.IO) {
         val langSpec = AiModelConfig.resolveSttLanguage(prefs.sttLanguageMode)
@@ -150,6 +165,7 @@ class GroqWhisperTranscriber(
                 rmsGateThreshold = speechGate,
                 gateReason = "no Groq API key",
                 whisperLang = reqLangLabel,
+                gainApplied = gainApplied,
                 promptUsed = promptToSend,
                 noiseFloor = noiseFloor,
                 rateLimitState = rateLimitManager.debugSummary()
@@ -167,6 +183,7 @@ class GroqWhisperTranscriber(
                 rmsGateThreshold = speechGate,
                 gateReason = rlDecision.reason ?: "rate limited",
                 whisperLang = reqLangLabel,
+                gainApplied = gainApplied,
                 promptUsed = promptToSend,
                 noiseFloor = noiseFloor,
                 rateLimitState = rateLimitManager.debugSummary()
@@ -182,9 +199,12 @@ class GroqWhisperTranscriber(
                 TAG,
                 "Whisper request -> bytes=${tempWav.length()} dur=${durationMs}ms " +
                     "peak=${peakRms.toInt()} mean=${meanRms.toInt()} floor=${noiseFloor.toInt()} " +
-                    "gate=${speechGate.toInt()} lang=$reqLangLabel prompt=\"${promptToSend.ifBlank { "<none>" }}\" ${rateLimitManager.debugSummary()}"
+                    "gate=${speechGate.toInt()} gain=${"%.2f".format(Locale.US, gainApplied)}x " +
+                    "lang=$reqLangLabel format=verbose_json temp=0 prompt=\"${promptToSend.ifBlank { "<none>" }}\" " +
+                    rateLimitManager.debugSummary()
             )
-            uploadToGroqWhisper(
+
+            val firstResult = uploadToGroqWhisper(
                 groqKey = groqKey,
                 wavFile = tempWav,
                 whisperLangHint = langSpec.whisperLanguageParam,
@@ -194,8 +214,57 @@ class GroqWhisperTranscriber(
                 meanRms = meanRms,
                 noiseFloor = noiseFloor,
                 speechGate = speechGate,
-                durationMs = durationMs
+                gainApplied = gainApplied,
+                durationMs = durationMs,
+                retriedWithEn = false
             )
+
+            // Auto-mode language lock: if Whisper detects anything other than EN or ML, retry ONCE with language=en
+            if (langSpec.mode == "auto" && firstResult is WhisperResult.RejectedLanguage && !firstResult.retriedWithEn) {
+                Log.w(
+                    TAG,
+                    "Auto mode detected disallowed lang='${firstResult.detectedLanguage}' " +
+                        "raw=\"${firstResult.rawText.take(60)}\" — retrying ONCE with language=en"
+                )
+                val retryGate = rateLimitManager.tryAcquire(
+                    provider = RateLimitedProvider.GROQ,
+                    consumeHourlySlot = true,
+                    enforceMinInterval = false
+                )
+                if (!retryGate.allowed) {
+                    return@withContext firstResult
+                }
+                val retryResult = uploadToGroqWhisper(
+                    groqKey = groqKey,
+                    wavFile = tempWav,
+                    whisperLangHint = "en",
+                    fallbackLocale = "en-IN",
+                    promptToSend = "",
+                    peakRms = peakRms,
+                    meanRms = meanRms,
+                    noiseFloor = noiseFloor,
+                    speechGate = speechGate,
+                    gainApplied = gainApplied,
+                    durationMs = durationMs,
+                    retriedWithEn = true
+                )
+                if (retryResult is WhisperResult.Transcript && !isPlausibleEnglishOrMalayalam(retryResult.text)) {
+                    val rejDiag = retryResult.diagnostics.copy(
+                        gateReason = "rejected after en retry (implausible script/text)"
+                    )
+                    Log.w(TAG, "Rejected after EN retry: ${rejDiag.toDebugSummary()}")
+                    return@withContext WhisperResult.RejectedLanguage(
+                        rawText = retryResult.text,
+                        detectedLanguage = retryResult.detectedLanguage,
+                        retriedWithEn = true,
+                        gainApplied = gainApplied,
+                        diagnostics = rejDiag
+                    )
+                }
+                retryResult
+            } else {
+                firstResult
+            }
         } catch (e: IOException) {
             Log.w(TAG, "Whisper IO error: ${e.message}")
             val diag = SttDiagnostics(
@@ -206,6 +275,7 @@ class GroqWhisperTranscriber(
                 rmsGateThreshold = speechGate,
                 gateReason = "HTTP/IO error: ${e.message?.take(60)}",
                 whisperLang = reqLangLabel,
+                gainApplied = gainApplied,
                 promptUsed = promptToSend,
                 noiseFloor = noiseFloor,
                 rateLimitState = rateLimitManager.debugSummary()
@@ -221,6 +291,7 @@ class GroqWhisperTranscriber(
                 rmsGateThreshold = speechGate,
                 gateReason = "error: ${t.message?.take(60)}",
                 whisperLang = reqLangLabel,
+                gainApplied = gainApplied,
                 promptUsed = promptToSend,
                 noiseFloor = noiseFloor,
                 rateLimitState = rateLimitManager.debugSummary()
@@ -243,7 +314,9 @@ class GroqWhisperTranscriber(
         meanRms: Double,
         noiseFloor: Double,
         speechGate: Double,
-        durationMs: Long
+        gainApplied: Double,
+        durationMs: Long,
+        retriedWithEn: Boolean
     ): WhisperResult {
         val reqLangLabel = whisperLangHint ?: "auto"
         val wavMediaType = "audio/wav".toMediaType()
@@ -251,6 +324,7 @@ class GroqWhisperTranscriber(
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", wavFile.name, wavFile.asRequestBody(wavMediaType))
             .addFormDataPart("model", WHISPER_MODEL)
+            .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
 
         if (promptToSend.isNotBlank()) {
@@ -279,6 +353,8 @@ class GroqWhisperTranscriber(
                     rmsGateThreshold = speechGate,
                     gateReason = decision.reason ?: "HTTP 429",
                     whisperLang = reqLangLabel,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
                     promptUsed = promptToSend,
                     noiseFloor = noiseFloor,
                     rateLimitState = rateLimitManager.debugSummary()
@@ -287,7 +363,7 @@ class GroqWhisperTranscriber(
                 return WhisperResult.RateLimited(decision, diag)
             }
             if (!response.isSuccessful) {
-                val safeErr = rawBody.replace(groqKey, "[REDACTED]").take(160)
+                val safeErr = rawBody.replace(groqKey, "[REDACTED]").take(240)
                 Log.w(TAG, "Whisper HTTP ${response.code} error=$safeErr")
                 val diag = SttDiagnostics(
                     sttRaw = "",
@@ -297,6 +373,8 @@ class GroqWhisperTranscriber(
                     rmsGateThreshold = speechGate,
                     gateReason = "HTTP error ${response.code}",
                     whisperLang = reqLangLabel,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
                     promptUsed = promptToSend,
                     noiseFloor = noiseFloor,
                     rateLimitState = rateLimitManager.debugSummary()
@@ -306,11 +384,15 @@ class GroqWhisperTranscriber(
 
             rateLimitManager.recordSuccess(RateLimitedProvider.GROQ)
 
-            val text = runCatching {
-                JsonParser.parseString(rawBody).asJsonObject.get("text")?.asString?.trim().orEmpty()
+            val parsedObj = runCatching {
+                JsonParser.parseString(rawBody).asJsonObject
             }.onFailure { err ->
-                Log.w(TAG, "Whisper JSON parse error: ${err.message}")
-            }.getOrDefault("")
+                Log.w(TAG, "Whisper verbose_json parse error: ${err.message}")
+            }.getOrNull()
+
+            val text = parsedObj?.get("text")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val rawDetectedLang = parsedObj?.get("language")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val detectedLang = normalizeWhisperLanguage(rawDetectedLang)
 
             if (text.isBlank()) {
                 val diag = SttDiagnostics(
@@ -321,6 +403,9 @@ class GroqWhisperTranscriber(
                     rmsGateThreshold = speechGate,
                     gateReason = "empty transcript",
                     whisperLang = reqLangLabel,
+                    detectedLanguage = detectedLang,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
                     promptUsed = promptToSend,
                     noiseFloor = noiseFloor,
                     rateLimitState = rateLimitManager.debugSummary()
@@ -328,6 +413,65 @@ class GroqWhisperTranscriber(
                 Log.w(TAG, "Whisper empty transcript: ${diag.toDebugSummary()}")
                 return WhisperResult.NoSpeech(diag)
             }
+
+            // Enforce language lock in Auto mode (accept only en and ml)
+            if (whisperLangHint == null) {
+                val allowedLang = detectedLang == "en" || detectedLang == "ml" ||
+                    (detectedLang.isBlank() && isPlausibleEnglishOrMalayalam(text))
+                if (!allowedLang) {
+                    val diag = SttDiagnostics(
+                        sttRaw = text,
+                        durationMs = durationMs,
+                        peakRms = peakRms,
+                        meanRms = meanRms,
+                        rmsGateThreshold = speechGate,
+                        gateReason = "disallowed language '$detectedLang'",
+                        whisperLang = reqLangLabel,
+                        detectedLanguage = detectedLang,
+                        retriedWithEn = retriedWithEn,
+                        gainApplied = gainApplied,
+                        promptUsed = promptToSend,
+                        noiseFloor = noiseFloor,
+                        rateLimitState = rateLimitManager.debugSummary()
+                    )
+                    Log.w(TAG, "Rejected Whisper language: ${diag.toDebugSummary()}")
+                    return WhisperResult.RejectedLanguage(
+                        rawText = text,
+                        detectedLanguage = detectedLang.ifBlank { "unknown" },
+                        retriedWithEn = retriedWithEn,
+                        gainApplied = gainApplied,
+                        diagnostics = diag
+                    )
+                }
+            }
+
+            // Also reject non-Latin/non-Malayalam script even on forced language
+            if (!isPlausibleEnglishOrMalayalam(text)) {
+                val diag = SttDiagnostics(
+                    sttRaw = text,
+                    durationMs = durationMs,
+                    peakRms = peakRms,
+                    meanRms = meanRms,
+                    rmsGateThreshold = speechGate,
+                    gateReason = "non-EN/ML script rejected",
+                    whisperLang = reqLangLabel,
+                    detectedLanguage = detectedLang,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
+                    promptUsed = promptToSend,
+                    noiseFloor = noiseFloor,
+                    rateLimitState = rateLimitManager.debugSummary()
+                )
+                Log.w(TAG, "Rejected Whisper foreign script: ${diag.toDebugSummary()}")
+                return WhisperResult.RejectedLanguage(
+                    rawText = text,
+                    detectedLanguage = detectedLang.ifBlank { "unknown" },
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
+                    diagnostics = diag
+                )
+            }
+
             if (isPromptEcho(text, promptToSend)) {
                 val diag = SttDiagnostics(
                     sttRaw = text,
@@ -337,6 +481,9 @@ class GroqWhisperTranscriber(
                     rmsGateThreshold = speechGate,
                     gateReason = "hallucination filter (prompt echo)",
                     whisperLang = reqLangLabel,
+                    detectedLanguage = detectedLang,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
                     promptUsed = promptToSend,
                     noiseFloor = noiseFloor,
                     rateLimitState = rateLimitManager.debugSummary()
@@ -344,6 +491,7 @@ class GroqWhisperTranscriber(
                 Log.w(TAG, "Rejected Whisper prompt echo: ${diag.toDebugSummary()}")
                 return WhisperResult.FilteredHallucination(text, diag)
             }
+
             if (isKnownHallucination(text)) {
                 val diag = SttDiagnostics(
                     sttRaw = text,
@@ -353,6 +501,9 @@ class GroqWhisperTranscriber(
                     rmsGateThreshold = speechGate,
                     gateReason = "hallucination filter",
                     whisperLang = reqLangLabel,
+                    detectedLanguage = detectedLang,
+                    retriedWithEn = retriedWithEn,
+                    gainApplied = gainApplied,
                     promptUsed = promptToSend,
                     noiseFloor = noiseFloor,
                     rateLimitState = rateLimitManager.debugSummary()
@@ -360,6 +511,13 @@ class GroqWhisperTranscriber(
                 Log.w(TAG, "Rejected Whisper hallucination: ${diag.toDebugSummary()}")
                 return WhisperResult.FilteredHallucination(text, diag)
             }
+
+            val resolvedLang = when {
+                detectedLang == "ml" || BilingualTextSplitter.containsMalayalam(text) -> "ml"
+                whisperLangHint == "ml" -> "ml"
+                else -> "en"
+            }
+            val effectiveLocale = if (resolvedLang == "ml") "ml-IN" else fallbackLocale
             val diag = SttDiagnostics(
                 sttRaw = text,
                 durationMs = durationMs,
@@ -368,6 +526,9 @@ class GroqWhisperTranscriber(
                 rmsGateThreshold = speechGate,
                 gateReason = "accepted",
                 whisperLang = reqLangLabel,
+                detectedLanguage = detectedLang.ifBlank { resolvedLang },
+                retriedWithEn = retriedWithEn,
+                gainApplied = gainApplied,
                 promptUsed = promptToSend,
                 noiseFloor = noiseFloor,
                 rateLimitState = rateLimitManager.debugSummary()
@@ -375,8 +536,11 @@ class GroqWhisperTranscriber(
             Log.i(TAG, "Whisper accepted: ${diag.toDebugSummary()}")
             return WhisperResult.Transcript(
                 text = text,
-                whisperLangHint = whisperLangHint,
-                fallbackLocale = fallbackLocale,
+                whisperLangHint = whisperLangHint ?: resolvedLang,
+                detectedLanguage = detectedLang.ifBlank { resolvedLang },
+                retriedWithEn = retriedWithEn,
+                gainApplied = gainApplied,
+                fallbackLocale = effectiveLocale,
                 meanRms = meanRms,
                 durationMs = durationMs,
                 diagnostics = diag
@@ -384,10 +548,30 @@ class GroqWhisperTranscriber(
         }
     }
 
-    /**
-     * Retained prompt-echo filter (triggers only when a prompt was sent, or when Whisper echoes the
-     * legacy prompt verbatim).
-     */
+    private fun normalizeWhisperLanguage(raw: String): String {
+        val low = raw.lowercase(Locale.ROOT).trim()
+        return when (low) {
+            "en", "english" -> "en"
+            "ml", "malayalam" -> "ml"
+            else -> low
+        }
+    }
+
+    private fun isPlausibleEnglishOrMalayalam(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (!BilingualTextSplitter.isLatinOrMalayalamScriptOnly(trimmed)) return false
+        // Reject heavy Romance/European diacritic hallucinations (e.g. "ho com'è il C-A") when clearly non-EN/ML
+        val hasMalayalam = BilingualTextSplitter.containsMalayalam(trimmed)
+        if (!hasMalayalam) {
+            val accentedLetters = trimmed.count { it in '\u00C0'..'\u024F' }
+            if (accentedLetters >= 1 && trimmed.split(Regex("\\s+")).size <= 6) {
+                return false
+            }
+        }
+        return true
+    }
+
     internal fun isPromptEcho(raw: String, promptSent: String): Boolean {
         val norm = normalizeForFilter(raw)
         if (norm.isEmpty()) return false
@@ -404,7 +588,6 @@ class GroqWhisperTranscriber(
             }
             return false
         }
-        // Even with no prompt sent, drop the full multi-phrase legacy prompt echo if cached server-side
         return norm == LEGACY_PROMPT_ECHO_NORM
     }
 
@@ -439,7 +622,7 @@ class GroqWhisperTranscriber(
             put("WAVE".toByteArray(Charsets.US_ASCII))
             put("fmt ".toByteArray(Charsets.US_ASCII))
             putInt(16)
-            putShort(1) // PCM
+            putShort(1)
             putShort(channels.toShort())
             putInt(sampleRate)
             putInt(byteRate)
@@ -467,8 +650,6 @@ class GroqWhisperTranscriber(
         private const val PROMPT_ECHO_OVERLAP_RATIO = 0.60
         private const val CLEAN_PROMPT_FLOOR_MULTIPLIER = 6.0
         private const val LEGACY_PROMPT_ECHO_NORM = "open chrome open whatsapp stop"
-        private val PROMPT_PHRASES = setOf("open chrome", "open whatsapp", "stop")
-        private val PROMPT_WORDS = setOf("open", "chrome", "whatsapp", "stop")
 
         fun buildWavBytes(
             pcmData: ByteArray,

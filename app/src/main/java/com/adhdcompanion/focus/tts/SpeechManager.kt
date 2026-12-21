@@ -29,12 +29,13 @@ import java.util.concurrent.atomic.AtomicLong
  * Unified speech output facade coordinating [TtsManager] (bilingual `sonnx` / Custom HTTP /
  * Speechify), Gemini TTS, and scored local Android `TextToSpeech` (`en-IN` / `ml-IN`).
  *
- * Guarantees:
- * - Bilingual script splitting (`U+0D00–U+0D7F` -> `ml-IN`, everything else -> `en-IN`).
- * - Single [AudioFocusCoordinator] owner with `turnId` isolation.
- * - Watchdog timeouts ensure a stalled/failed TTS engine never leaves `speakingFlag` true,
- *   AudioFocus held, or `JarvisForegroundService`'s listening loop stuck.
- * - [stopSpeaking] cancels mid-sentence across ALL segments and engines.
+ * Phase 1b guarantees:
+ * - Initializes Android TTS in the background (`warmUpAndroidTtsAsync`); watchdog never fires during init.
+ * - Replaces fixed watchdogs with length-based timeout (`len * 80ms + 3000ms`, no low cap).
+ * - Traceable `stopSpeaking(reason, caller)` logs every stop under `KairosTTS`.
+ * - Logs `"TTS done engine=... played=Xms expected=Yms"` or `"TTS CUT reason=... played=Xms expected=Yms"`.
+ * - Transient audio focus pauses/ducks and resumes (4 s window); only permanent loss stops speech.
+ * - Matches locale for non-Latin / non-Malayalam scripts when falling back from `sonnx`.
  */
 class SpeechManager(
     private val context: Context,
@@ -44,13 +45,24 @@ class SpeechManager(
     private val audioFocusCoordinator: AudioFocusCoordinator = AudioFocusCoordinator(context),
     private val cueManager: CueManager = CueManager(prefs)
 ) {
+    @Volatile
     private var androidTts: TextToSpeech? = null
+    @Volatile
     private var androidTtsReady = false
+    private val androidInitStarted = AtomicBoolean(false)
+
     private var pendingSegments: List<BilingualTextSplitter.ScriptSegment>? = null
+    private var pendingNextIndex: Int = 0
     private var pendingOnDone: (() -> Unit)? = null
     private var pendingTurnId: Long = -1L
     private var pendingUtteranceId: String? = null
     private var pendingWatchdog: Runnable? = null
+    private var pendingReleaseFocusOnEnd: Boolean = true
+    private var androidReplyStartMs: Long = 0L
+    private var androidExpectedMs: Long = 0L
+    private var androidPausedByFocus: Boolean = false
+    private var pausedResumeIndex: Int = -1
+
     private val fileSynthCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
     private var mediaPlayer: MediaPlayer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -60,70 +72,143 @@ class SpeechManager(
     private val speakingFlag = AtomicBoolean(false)
 
     init {
-        androidTts = TextToSpeech(context.applicationContext) { status ->
-            androidTtsReady = status == TextToSpeech.SUCCESS
-            Log.i(TAG, "Android TTS init status=$status ready=$androidTtsReady")
-            if (androidTtsReady) {
-                runCatching { androidTts?.setAudioAttributes(audioFocusCoordinator.speechAudioAttributes) }
-                androidTts?.language = Locale.getDefault()
-                androidTts?.setSpeechRate(0.98f)
-                androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        if (utteranceId != null) {
-                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
-                                mainHandler.post { cb(true) }
-                                return
+        warmUpAndroidTtsAsync()
+    }
+
+    /**
+     * Initializes Android `TextToSpeech` off the main thread so service startup and UI never stall.
+     * Safe to call repeatedly.
+     */
+    fun warmUpAndroidTtsAsync() {
+        if (!androidInitStarted.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val instance = TextToSpeech(context.applicationContext) { status ->
+                    mainHandler.post {
+                        androidTtsReady = status == TextToSpeech.SUCCESS
+                        Log.i(TAG, "Android TTS background init status=$status ready=$androidTtsReady")
+                        if (androidTtsReady) {
+                            runCatching { androidTts?.setAudioAttributes(audioFocusCoordinator.speechAudioAttributes) }
+                            androidTts?.language = Locale.getDefault()
+                            androidTts?.setSpeechRate(0.98f)
+                            androidTts?.setOnUtteranceProgressListener(buildUtteranceListener())
+                            cancelPendingWatchdog()
+                            val queued = pendingSegments
+                            val queuedDone = pendingOnDone
+                            val queuedTurn = pendingTurnId
+                            val queuedIdx = pendingNextIndex
+                            val queuedRelease = pendingReleaseFocusOnEnd
+                            if (!queued.isNullOrEmpty() && queuedTurn == latestRequestTurn.get()) {
+                                pendingSegments = null
+                                audioFocusCoordinator.requestPlaybackFocus(queuedTurn, buildAndroidFocusCallbacks(queuedTurn))
+                                speakAndroidSegmentsSequentially(queued, queuedIdx, queuedTurn, queuedDone, queuedRelease)
                             }
-                        }
-                        if (utteranceId == pendingUtteranceId) {
-                            finishAndroidUtterance()
+                        } else {
+                            cancelPendingWatchdog()
+                            pendingSegments = null
+                            val cb = pendingOnDone
+                            pendingOnDone = null
+                            pendingTurnId = -1L
+                            speakingFlag.set(false)
+                            audioFocusCoordinator.abandonAll()
+                            cb?.invoke()
                         }
                     }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        if (utteranceId != null) {
-                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
-                                mainHandler.post { cb(false) }
-                                return
-                            }
-                        }
-                        if (utteranceId == pendingUtteranceId) {
-                            finishAndroidUtterance()
-                        }
-                    }
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        Log.w(TAG, "Android TTS utterance error=$errorCode id=$utteranceId")
-                        if (utteranceId != null) {
-                            fileSynthCallbacks.remove(utteranceId)?.let { cb ->
-                                mainHandler.post { cb(false) }
-                                return
-                            }
-                        }
-                        if (utteranceId == pendingUtteranceId) {
-                            finishAndroidUtterance()
-                        }
-                    }
-                })
-                cancelPendingWatchdog()
-                val queued = pendingSegments
-                val queuedDone = pendingOnDone
-                val queuedTurn = pendingTurnId
-                pendingSegments = null
-                pendingOnDone = null
-                pendingTurnId = -1L
-                if (!queued.isNullOrEmpty() && queuedTurn == latestRequestTurn.get()) {
-                    speakAndroidSegmentsSequentially(queued, 0, queuedTurn, queuedDone, releaseFocusOnEnd = true)
                 }
-            } else {
-                cancelPendingWatchdog()
-                pendingSegments = null
+                androidTts = instance
+            } catch (t: Throwable) {
+                Log.e(TAG, "Android TTS background init failed: ${t.message}", t)
+                androidInitStarted.set(false)
+            }
+        }, "KairosAndroidTtsInit").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun buildUtteranceListener() = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) {}
+        override fun onDone(utteranceId: String?) {
+            if (utteranceId != null) {
+                fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                    mainHandler.post { cb(true) }
+                    return
+                }
+            }
+            if (utteranceId == pendingUtteranceId) {
+                finishAndroidUtterance()
+            }
+        }
+        @Deprecated("Deprecated in Java")
+        override fun onError(utteranceId: String?) {
+            if (utteranceId != null) {
+                fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                    mainHandler.post { cb(false) }
+                    return
+                }
+            }
+            if (utteranceId == pendingUtteranceId) {
+                finishAndroidUtterance()
+            }
+        }
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            Log.w(TAG, "Android TTS utterance error=$errorCode id=$utteranceId")
+            if (utteranceId != null) {
+                fileSynthCallbacks.remove(utteranceId)?.let { cb ->
+                    mainHandler.post { cb(false) }
+                    return
+                }
+            }
+            if (utteranceId == pendingUtteranceId) {
+                finishAndroidUtterance()
+            }
+        }
+    }
+
+    private fun buildAndroidFocusCallbacks(turnId: Long): AudioFocusCoordinator.FocusCallbacks {
+        return object : AudioFocusCoordinator.FocusCallbacks {
+            override fun onPermanentLoss() {
+                if (turnId == latestRequestTurn.get()) {
+                    stopSpeaking(reason = "permanent_audio_focus_loss", caller = "SpeechManager.androidTts")
+                }
+            }
+
+            override fun onPauseTransient() {
+                if (turnId != latestRequestTurn.get()) return
+                androidPausedByFocus = true
+                // Pause cleanly between chunks; remember current chunk index so we resume it on focus gain
+                pausedResumeIndex = pendingNextIndex
+                mediaPlayer?.let { mp ->
+                    runCatching { if (mp.isPlaying) mp.pause() }
+                }
+                Log.i(TAG, "SpeechManager paused for transient focus loss turnId=$turnId resumeIdx=$pausedResumeIndex")
+            }
+
+            override fun onDuck(ducked: Boolean) {
+                if (turnId != latestRequestTurn.get()) return
+                mediaPlayer?.let { mp ->
+                    val vol = if (ducked) DUCK_VOLUME else 1.0f
+                    runCatching { mp.setVolume(vol, vol) }
+                }
+                Log.i(TAG, "SpeechManager ducked=$ducked turnId=$turnId")
+            }
+
+            override fun onResumeFromTransient() {
+                if (turnId != latestRequestTurn.get()) return
+                if (!androidPausedByFocus) return
+                androidPausedByFocus = false
+                mediaPlayer?.let { mp ->
+                    runCatching { if (!mp.isPlaying) mp.start() }
+                    return
+                }
+                val segs = pendingSegments
                 val cb = pendingOnDone
-                pendingOnDone = null
-                pendingTurnId = -1L
-                speakingFlag.set(false)
-                audioFocusCoordinator.abandonAll()
-                mainHandler.post { cb?.invoke() }
+                val idx = pausedResumeIndex.coerceAtLeast(0)
+                val release = pendingReleaseFocusOnEnd
+                pausedResumeIndex = -1
+                if (!segs.isNullOrEmpty() && idx < segs.size && pendingUtteranceId == null) {
+                    speakAndroidSegmentsSequentially(segs, idx, turnId, cb, release)
+                }
             }
         }
     }
@@ -140,7 +225,7 @@ class SpeechManager(
         cancelPendingWatchdog()
         val w = Runnable {
             pendingWatchdog = null
-            Log.w(TAG, "Android TTS watchdog fired after ${timeoutMs}ms ($reason)")
+            Log.w(TAG, "Android TTS length watchdog fired after ${timeoutMs}ms ($reason)")
             onTimeout()
         }
         pendingWatchdog = w
@@ -279,24 +364,29 @@ class SpeechManager(
     fun testAndroidVoice(sampleText: String, onResult: (Boolean, String) -> Unit) {
         val tts = androidTts
         if (tts == null || !androidTtsReady) {
-            onResult(false, "FAIL: Android TTS engine not ready")
+            warmUpAndroidTtsAsync()
+            onResult(false, "FAIL: Android TTS engine still initializing — try again in a second.")
             return
         }
         val turnId = turnSeq.incrementAndGet()
         latestRequestTurn.set(turnId)
         speakingFlag.set(true)
-        val voiceName = applyBestVoiceForSegment(tts, isMalayalam = false) ?: "default"
+        val voiceName = applyBestVoiceForSegment(tts, sampleText, isMalayalam = false) ?: "default"
         val utteranceId = "kairos_test_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
         pendingTurnId = turnId
+        androidReplyStartMs = System.currentTimeMillis()
+        androidExpectedMs = estimateExpectedSpeechDurationMs(sampleText)
         pendingOnDone = {
+            val played = (System.currentTimeMillis() - androidReplyStartMs).coerceAtLeast(0L)
+            Log.i(TAG, "TTS done engine=android played=${played}ms expected=${androidExpectedMs}ms")
             audioFocusCoordinator.abandonAll()
             speakingFlag.set(false)
             cueManager.markTtsPlaybackEnded()
             onResult(true, "PASS ($voiceName)")
         }
-        audioFocusCoordinator.requestPlaybackFocus(turnId) { stopSpeaking() }
-        armPendingWatchdog(5_000L, "testAndroidVoice") {
+        audioFocusCoordinator.requestPlaybackFocus(turnId, buildAndroidFocusCallbacks(turnId))
+        armPendingWatchdog(estimateUtteranceTimeoutMs(sampleText), "testAndroidVoice") {
             if (pendingUtteranceId == utteranceId) {
                 pendingUtteranceId = null
                 pendingOnDone = null
@@ -325,7 +415,7 @@ class SpeechManager(
             mainHandler.post { onResult(false) }
             return
         }
-        applyBestVoiceForSegment(tts, BilingualTextSplitter.containsMalayalam(cleaned))
+        applyBestVoiceForSegment(tts, cleaned, BilingualTextSplitter.containsMalayalam(cleaned))
         outFile.parentFile?.mkdirs()
         val utteranceId = "kairos_synth_${System.currentTimeMillis()}"
         fileSynthCallbacks[utteranceId] = onResult
@@ -336,11 +426,6 @@ class SpeechManager(
         }
     }
 
-    /**
-     * Speaks a single script segment via Android TTS (`ml-IN` or `en-IN`) without disturbing
-     * AudioFocus owned by the parent `sonnx` bilingual utterance. Protected by a watchdog so a
-     * silent Android TTS callback never hangs the coroutine or locks the mic.
-     */
     private fun speakSingleAndroidSegment(
         segment: BilingualTextSplitter.ScriptSegment,
         turnId: Long,
@@ -358,7 +443,7 @@ class SpeechManager(
                 onSegmentDone()
             }
         }
-        applyBestVoiceForSegment(tts, segment.isMalayalam)
+        applyBestVoiceForSegment(tts, segment.text, segment.isMalayalam)
         val utteranceId = "kairos_seg_${turnId}_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
         pendingTurnId = turnId
@@ -383,42 +468,30 @@ class SpeechManager(
 
     private fun speakBilingualAndroid(text: String, turnId: Long, onDone: (() -> Unit)?) {
         JarvisAgentBus.updateState { it.copy(lastTtsEngine = "android") }
-        val segments = BilingualTextSplitter.split(text)
+        val segments = BilingualTextSplitter.splitSentenceChunks(text, maxWords = 18)
         if (segments.isEmpty()) {
             speakingFlag.set(false)
             audioFocusCoordinator.abandonAll()
             mainHandler.post { onDone?.invoke() }
             return
         }
-        val tts = androidTts
-        if (tts == null) {
-            speakingFlag.set(false)
-            audioFocusCoordinator.abandonAll()
-            mainHandler.post { onDone?.invoke() }
+        androidReplyStartMs = System.currentTimeMillis()
+        androidExpectedMs = estimateExpectedSpeechDurationMs(text)
+        androidPausedByFocus = false
+        pausedResumeIndex = -1
+        pendingSegments = segments
+        pendingNextIndex = 0
+        pendingOnDone = onDone
+        pendingTurnId = turnId
+        pendingReleaseFocusOnEnd = true
+
+        if (!androidTtsReady || androidTts == null) {
+            // Queue cleanly without arming any watchdog during background init
+            Log.i(TAG, "Android TTS initializing — queued turnId=$turnId (${segments.size} segments) with NO init watchdog")
+            warmUpAndroidTtsAsync()
             return
         }
-        if (!androidTtsReady) {
-            pendingSegments = segments
-            pendingOnDone = onDone
-            pendingTurnId = turnId
-            armPendingWatchdog(ANDROID_INIT_TIMEOUT_MS, "androidTts-init") {
-                if (pendingTurnId == turnId) {
-                    pendingSegments = null
-                    val cb = pendingOnDone
-                    pendingOnDone = null
-                    pendingTurnId = -1L
-                    speakingFlag.set(false)
-                    audioFocusCoordinator.abandonAll()
-                    mainHandler.post { cb?.invoke() }
-                }
-            }
-            return
-        }
-        audioFocusCoordinator.requestPlaybackFocus(turnId) {
-            if (turnId == latestRequestTurn.get()) {
-                stopSpeaking()
-            }
-        }
+        audioFocusCoordinator.requestPlaybackFocus(turnId, buildAndroidFocusCallbacks(turnId))
         speakAndroidSegmentsSequentially(segments, 0, turnId, onDone, releaseFocusOnEnd = true)
     }
 
@@ -434,8 +507,18 @@ class SpeechManager(
             if (releaseFocusOnEnd) audioFocusCoordinator.abandonAll()
             return
         }
+        if (androidPausedByFocus) {
+            pausedResumeIndex = index
+            pendingNextIndex = index
+            Log.i(TAG, "Android TTS paused before segment=$index/${segments.size} awaiting focus return")
+            return
+        }
         if (index >= segments.size) {
             cancelPendingWatchdog()
+            val played = if (androidReplyStartMs > 0L) (System.currentTimeMillis() - androidReplyStartMs).coerceAtLeast(0L) else 0L
+            Log.i(TAG, "TTS done engine=android played=${played}ms expected=${androidExpectedMs}ms segments=${segments.size}")
+            pendingSegments = null
+            pendingNextIndex = 0
             if (releaseFocusOnEnd) audioFocusCoordinator.abandonAll()
             speakingFlag.set(false)
             cueManager.markTtsPlaybackEnded()
@@ -452,12 +535,21 @@ class SpeechManager(
         }
 
         val seg = segments[index]
-        applyBestVoiceForSegment(tts, seg.isMalayalam)
+        pendingSegments = segments
+        pendingNextIndex = index
+        pendingReleaseFocusOnEnd = releaseFocusOnEnd
+        applyBestVoiceForSegment(tts, seg.text, seg.isMalayalam)
         val utteranceId = "kairos_tts_${turnId}_${index}_${System.currentTimeMillis()}"
         pendingUtteranceId = utteranceId
         pendingTurnId = turnId
         pendingOnDone = {
-            speakAndroidSegmentsSequentially(segments, index + 1, turnId, onDone, releaseFocusOnEnd)
+            if (androidPausedByFocus) {
+                pausedResumeIndex = index + 1
+                pendingNextIndex = index + 1
+                Log.i(TAG, "Android TTS paused after segment=$index awaiting focus return")
+            } else {
+                speakAndroidSegmentsSequentially(segments, index + 1, turnId, onDone, releaseFocusOnEnd)
+            }
         }
         armPendingWatchdog(estimateUtteranceTimeoutMs(seg.text), "androidSegment-$index") {
             if (pendingUtteranceId == utteranceId) {
@@ -477,13 +569,24 @@ class SpeechManager(
         }
     }
 
+    /** Length-based Android TTS timeout: ~80 ms per char + 3 s (no low fixed cap). */
     private fun estimateUtteranceTimeoutMs(text: String): Long {
         val len = text.trim().length
-        return (len * 95L + 3_500L).coerceIn(4_500L, 25_000L)
+        return (len * 80L + 3_000L).coerceAtLeast(3_500L)
     }
 
-    private fun applyBestVoiceForSegment(tts: TextToSpeech, isMalayalam: Boolean): String? {
-        val preferredLocale = if (isMalayalam) Locale("ml", "IN") else Locale("en", "IN")
+    private fun estimateExpectedSpeechDurationMs(text: String): Long {
+        val len = text.trim().length
+        return (len * 65L).coerceAtLeast(400L)
+    }
+
+    private fun applyBestVoiceForSegment(tts: TextToSpeech, text: String, isMalayalam: Boolean): String? {
+        val scriptLocale = BilingualTextSplitter.detectFallbackLocaleForScript(text)
+        val preferredLocale = when {
+            isMalayalam -> Locale("ml", "IN")
+            scriptLocale != null -> scriptLocale
+            else -> Locale("en", "IN")
+        }
         return runCatching {
             val bestVoice = selectBestVoice(tts, preferredLocale)
             if (bestVoice != null) {
@@ -570,15 +673,13 @@ class SpeechManager(
             FileOutputStream(tempFile).use { it.write(bytes) }
 
             releaseLocalMediaPlayer()
-            audioFocusCoordinator.requestPlaybackFocus(turnId) {
-                if (turnId == latestRequestTurn.get()) {
-                    releaseLocalMediaPlayer()
-                }
-            }
+            audioFocusCoordinator.requestPlaybackFocus(turnId, buildAndroidFocusCallbacks(turnId))
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(audioFocusCoordinator.speechAudioAttributes)
                 setDataSource(tempFile.absolutePath)
                 setOnCompletionListener { mp ->
+                    val played = if (androidReplyStartMs > 0L) (System.currentTimeMillis() - androidReplyStartMs).coerceAtLeast(0L) else 0L
+                    Log.i(TAG, "TTS done engine=gemini played=${played}ms expected=${androidExpectedMs}ms")
                     tempFile.delete()
                     runCatching { mp.reset() }
                     runCatching { mp.release() }
@@ -603,6 +704,8 @@ class SpeechManager(
                     true
                 }
                 prepare()
+                androidReplyStartMs = System.currentTimeMillis()
+                androidExpectedMs = runCatching { duration.toLong().coerceAtLeast(0L) }.getOrDefault(0L)
                 start()
             }
             true
@@ -651,27 +754,38 @@ class SpeechManager(
     }
 
     /**
-     * Unified stop cancelling mid-sentence across ALL engines and bilingual segments.
+     * Unified stop cancelling mid-sentence across ALL engines and bilingual segments,
+     * with traceable reason and caller logging.
      */
-    fun stopSpeaking() {
+    fun stopSpeaking(reason: String = "unspecified", caller: String = "unknown") {
+        val wasSpeaking = speakingFlag.get()
+        if (wasSpeaking && androidReplyStartMs > 0L) {
+            val played = (System.currentTimeMillis() - androidReplyStartMs).coerceAtLeast(0L)
+            Log.w(TAG, "TTS CUT reason=$reason caller=$caller engine=android played=${played}ms expected=${androidExpectedMs}ms")
+        } else {
+            Log.d(TAG, "SpeechManager.stopSpeaking reason=$reason caller=$caller (wasSpeaking=$wasSpeaking)")
+        }
         latestRequestTurn.incrementAndGet()
         speakingFlag.set(false)
+        androidPausedByFocus = false
+        pausedResumeIndex = -1
         cancelPendingWatchdog()
         pendingSegments = null
         pendingOnDone = null
         pendingTurnId = -1L
         pendingUtteranceId = null
         mainHandler.removeCallbacksAndMessages(null)
-        ttsManager.stopSpeaking()
+        ttsManager.stopSpeaking(reason = reason, caller = caller)
         runCatching { androidTts?.stop() }
         releaseLocalMediaPlayer()
         audioFocusCoordinator.abandonAll()
     }
 
-    fun stop() = stopSpeaking()
+    fun stop(reason: String = "user_stop", caller: String = "SpeechManager.stop") =
+        stopSpeaking(reason = reason, caller = caller)
 
     fun release() {
-        stopSpeaking()
+        stopSpeaking(reason = "service_release", caller = "SpeechManager.release")
         ttsManager.release()
         androidTts?.shutdown()
         androidTts = null
@@ -679,7 +793,7 @@ class SpeechManager(
 
     companion object {
         private const val TAG = "KairosTTS"
-        private const val ANDROID_INIT_TIMEOUT_MS = 3_000L
+        private const val DUCK_VOLUME = 0.25f
 
         fun sanitizeForSpeech(raw: String): String = TtsManager.sanitizeForSpeech(raw)
 

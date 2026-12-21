@@ -82,6 +82,16 @@ class SherpaTtsEngine(context: Context) {
 
     private var activeJob: Job? = null
     private var activeAudioTrack: AudioTrack? = null
+    private val playbackPaused = AtomicBoolean(false)
+    private val playbackDucked = AtomicBoolean(false)
+    @Volatile
+    private var activeReplyStartMs: Long = 0L
+    @Volatile
+    private var activeExpectedDurationMs: Long = 0L
+    @Volatile
+    private var activeAudioStarted: Boolean = false
+    @Volatile
+    private var activeCompletedNormally: Boolean = false
 
     private val backend: SherpaTtsBackend by lazy {
         if (!BuildConfig.ENABLE_SHERPA_ONNX) {
@@ -426,7 +436,7 @@ class SherpaTtsEngine(context: Context) {
         onUnavailable: (reason: String) -> Unit,
         onDone: (() -> Unit)? = null
     ) {
-        val segments = BilingualTextSplitter.split(text)
+        val segments = BilingualTextSplitter.splitSentenceChunks(text, maxWords = STREAM_CHUNK_MAX_WORDS)
         if (segments.isEmpty()) {
             mainHandler.post { onDone?.invoke() }
             return
@@ -449,19 +459,25 @@ class SherpaTtsEngine(context: Context) {
             allowSegmentFallback = false,
             onAudioStarted = null,
             onAndroidFallbackSegment = { _, onSegmentDone -> onSegmentDone() },
+            onMidReplyFallback = null,
             onFailedBeforeAudio = { reason -> mainHandler.post { onUnavailable(reason) } },
             onDone = { mainHandler.post { onDone?.invoke() } }
         )
     }
 
     /**
-     * Speaks ordered bilingual [segments] gaplessly.
-     * [onAudioStarted] fires right when playback starts (used by `TtsManager` to cancel its 3s watchdog).
+     * Speaks ordered bilingual sentence chunks gaplessly on a single streaming `AudioTrack`.
+     * - Pipelines chunk N+1 synthesis on `Dispatchers.IO` while chunk N plays.
+     * - Keeps a buffer of at least 2 seconds.
+     * - Waits until `playbackHeadPosition >= totalFramesWritten` (timeout = totalDuration + 1 s)
+     *   before calling `stop()` and `release()`.
+     * - Invokes [onMidReplyFallback] with remaining text if synthesis fails after audio started.
      */
     fun speakSegments(
         segments: List<BilingualTextSplitter.ScriptSegment>,
         onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
         onAudioStarted: (() -> Unit)? = null,
+        onMidReplyFallback: ((remainingText: String) -> Unit)? = null,
         onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
         onDone: (() -> Unit)? = null
     ) {
@@ -470,9 +486,47 @@ class SherpaTtsEngine(context: Context) {
             allowSegmentFallback = true,
             onAudioStarted = onAudioStarted,
             onAndroidFallbackSegment = onAndroidFallbackSegment,
+            onMidReplyFallback = onMidReplyFallback,
             onFailedBeforeAudio = onFailedBeforeAudio,
             onDone = onDone
         )
+    }
+
+    fun pausePlayback() {
+        if (playbackPaused.compareAndSet(false, true)) {
+            val tr = activeAudioTrack
+            if (tr != null) {
+                runCatching {
+                    if (tr.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        tr.pause()
+                    }
+                }
+            }
+            Log.i(TAG, "sonnx AudioTrack paused (transient audio focus loss)")
+        }
+    }
+
+    fun resumePlayback() {
+        if (playbackPaused.compareAndSet(true, false)) {
+            val tr = activeAudioTrack
+            if (tr != null) {
+                runCatching {
+                    if (tr.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                        tr.play()
+                    }
+                }
+            }
+            Log.i(TAG, "sonnx AudioTrack resumed")
+        }
+    }
+
+    fun setDucked(ducked: Boolean) {
+        playbackDucked.set(ducked)
+        val tr = activeAudioTrack
+        if (tr != null) {
+            runCatching { tr.setVolume(if (ducked) DUCK_VOLUME else 1.0f) }
+        }
+        Log.i(TAG, "sonnx AudioTrack ducked=$ducked")
     }
 
     private fun speakSegmentsInternal(
@@ -480,6 +534,7 @@ class SherpaTtsEngine(context: Context) {
         allowSegmentFallback: Boolean,
         onAudioStarted: (() -> Unit)?,
         onAndroidFallbackSegment: (segment: BilingualTextSplitter.ScriptSegment, onSegmentDone: () -> Unit) -> Unit,
+        onMidReplyFallback: ((remainingText: String) -> Unit)? = null,
         onFailedBeforeAudio: ((reason: String) -> Unit)? = null,
         onDone: (() -> Unit)? = null
     ) {
@@ -490,11 +545,19 @@ class SherpaTtsEngine(context: Context) {
 
         val myGen = generation.incrementAndGet()
         cancelFlag.set(false)
+        playbackPaused.set(false)
+        playbackDucked.set(false)
+        activeAudioStarted = false
+        activeCompletedNormally = false
+        activeReplyStartMs = 0L
+        activeExpectedDurationMs = 0L
         stopActivePlaybackOnly()
 
         activeJob = scope.launch {
             var track: AudioTrack? = null
             var trackSampleRate = 0
+            var totalFramesWritten = 0L
+            var pausedAccumMs = 0L
             var anyAudioPlayed = false
             var anySonnxAudioPlayed = false
             var startedNotified = false
@@ -503,6 +566,8 @@ class SherpaTtsEngine(context: Context) {
             fun notifyStartedOnce() {
                 if (!startedNotified) {
                     startedNotified = true
+                    activeAudioStarted = true
+                    activeReplyStartMs = System.currentTimeMillis()
                     onAudioStarted?.invoke()
                 }
             }
@@ -525,9 +590,12 @@ class SherpaTtsEngine(context: Context) {
                             return@launch
                         }
                         if (track != null) {
-                            drainAndReleaseTrack(track)
+                            val drainPaused = waitForTrackDrain(track, totalFramesWritten, trackSampleRate, myGen)
+                            pausedAccumMs += drainPaused
+                            releaseTrackQuietly(track)
                             track = null
                             trackSampleRate = 0
+                            totalFramesWritten = 0L
                         }
                         if (cancelFlag.get() || myGen != generation.get()) return@launch
                         notifyStartedOnce()
@@ -544,6 +612,7 @@ class SherpaTtsEngine(context: Context) {
                     prefetchedDeferred = null
                     prefetchedIdx = -1
 
+                    // Start synthesizing chunk N+1 in parallel BEFORE chunk N plays
                     if (idx + 1 < segments.size && !cancelFlag.get() && myGen == generation.get()) {
                         val nextDef = startPrefetchIfPossible(idx + 1, segments, myGen, keepOnlyOne)
                         if (nextDef != null) {
@@ -556,16 +625,34 @@ class SherpaTtsEngine(context: Context) {
                     if (cancelFlag.get() || myGen != generation.get()) return@launch
 
                     if (audio == null) {
+                        val detail = lastLoadError
+                            ?: "sonnx synthesis produced no audio | ${describeBundlePaths(bundle)}"
                         if (!allowSegmentFallback) {
-                            val detail = lastLoadError
-                                ?: "sonnx synthesis produced no audio | ${describeBundlePaths(bundle)}"
                             onFailedBeforeAudio?.invoke(detail)
                             return@launch
                         }
+                        // If we already started speaking, hand remaining text seamlessly to next engine
+                        if (anyAudioPlayed && onMidReplyFallback != null) {
+                            if (track != null) {
+                                pausedAccumMs += waitForTrackDrain(track, totalFramesWritten, trackSampleRate, myGen)
+                                releaseTrackQuietly(track)
+                                track = null
+                                trackSampleRate = 0
+                                totalFramesWritten = 0L
+                            }
+                            val remainingText = segments.drop(idx).joinToString(" ") { it.text }.trim()
+                            Log.w(TAG, "sonnx failed mid-reply at chunk=$idx/${segments.size} ($detail) — continuing remaining text on next engine")
+                            if (remainingText.isNotBlank()) {
+                                mainHandler.post { onMidReplyFallback(remainingText) }
+                                return@launch
+                            }
+                        }
                         if (track != null) {
-                            drainAndReleaseTrack(track)
+                            pausedAccumMs += waitForTrackDrain(track, totalFramesWritten, trackSampleRate, myGen)
+                            releaseTrackQuietly(track)
                             track = null
                             trackSampleRate = 0
+                            totalFramesWritten = 0L
                         }
                         notifyStartedOnce()
                         anyAudioPlayed = true
@@ -585,32 +672,44 @@ class SherpaTtsEngine(context: Context) {
                         track = createStreamingTrack(targetRate)
                         trackSampleRate = targetRate
                         activeAudioTrack = track
-                        track?.play()
+                        if (playbackDucked.get()) {
+                            runCatching { track?.setVolume(DUCK_VOLUME) }
+                        }
+                        if (!playbackPaused.get()) {
+                            track?.play()
+                        }
                     }
                     val activeTrack = track
                     if (activeTrack == null) {
-                        onFailedBeforeAudio?.invoke("AudioTrack initialization failed")
+                        if (anyAudioPlayed && onMidReplyFallback != null) {
+                            val remainingText = segments.drop(idx).joinToString(" ") { it.text }.trim()
+                            mainHandler.post { onMidReplyFallback(remainingText) }
+                        } else {
+                            onFailedBeforeAudio?.invoke("AudioTrack initialization failed")
+                        }
                         return@launch
                     }
 
                     notifyStartedOnce()
                     anyAudioPlayed = true
                     anySonnxAudioPlayed = true
-                    val ok = withContext(Dispatchers.IO) {
+
+                    val chunkDurationMs = (samplesToWrite.size.toLong() * 1000L) / targetRate.coerceAtLeast(1)
+                    activeExpectedDurationMs += chunkDurationMs
+
+                    val writeOutcome = withContext(Dispatchers.IO) {
                         writeFloatPcmStreaming(activeTrack, samplesToWrite, myGen)
                     }
-                    if (!ok || cancelFlag.get() || myGen != generation.get()) {
+                    totalFramesWritten += writeOutcome.framesWritten
+                    pausedAccumMs += writeOutcome.pausedMs
+                    if (!writeOutcome.ok || cancelFlag.get() || myGen != generation.get()) {
                         return@launch
                     }
                 }
 
-                track?.let { tr ->
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            tr.stop()
-                            Thread.sleep(60L)
-                        }
-                    }
+                // Wait until playbackHeadPosition reaches totalFramesWritten (timeout = totalDuration + 1s)
+                if (track != null && totalFramesWritten > 0L && trackSampleRate > 0) {
+                    pausedAccumMs += waitForTrackDrain(track, totalFramesWritten, trackSampleRate, myGen)
                 }
 
                 if (!cancelFlag.get() && myGen == generation.get()) {
@@ -618,6 +717,11 @@ class SherpaTtsEngine(context: Context) {
                     if (!succeeded) {
                         onFailedBeforeAudio?.invoke(lastLoadError ?: "sonnx synthesis produced no audio")
                     } else {
+                        activeCompletedNormally = true
+                        val playedMs = if (activeReplyStartMs > 0L) {
+                            (System.currentTimeMillis() - activeReplyStartMs - pausedAccumMs).coerceAtLeast(0L)
+                        } else 0L
+                        Log.i(TAG, "TTS done engine=sonnx played=${playedMs}ms expected=${activeExpectedDurationMs}ms frames=$totalFramesWritten")
                         onDone?.invoke()
                     }
                 }
@@ -627,25 +731,62 @@ class SherpaTtsEngine(context: Context) {
                 val detail = formatThrowable(root)
                 recordLoadError(detail, root)
                 if (!cancelFlag.get() && myGen == generation.get()) {
-                    onFailedBeforeAudio?.invoke(detail)
-                }
-            } finally {
-                track?.let { tr ->
-                    if (activeAudioTrack === tr) activeAudioTrack = null
-                    runCatching {
-                        if (tr.playState == AudioTrack.PLAYSTATE_PLAYING) tr.stop()
-                        tr.release()
+                    if (anyAudioPlayed && onMidReplyFallback != null) {
+                        onMidReplyFallback(segments.joinToString(" ") { it.text }.trim())
+                    } else {
+                        onFailedBeforeAudio?.invoke(detail)
                     }
                 }
+            } finally {
+                track?.let { tr -> releaseTrackQuietly(tr) }
             }
         }
     }
 
-    private fun drainAndReleaseTrack(track: AudioTrack?) {
-        if (track == null) return
-        runCatching { track.stop() }
-        runCatching { track.release() }
+    private suspend fun waitForTrackDrain(
+        track: AudioTrack,
+        totalFramesWritten: Long,
+        sampleRate: Int,
+        myGen: Int
+    ): Long = withContext(Dispatchers.IO) {
+        if (totalFramesWritten <= 0L || sampleRate <= 0) return@withContext 0L
+        val expectedTotalMs = (totalFramesWritten * 1000L) / sampleRate
+        val drainTimeoutMs = expectedTotalMs + DRAIN_TIMEOUT_EXTRA_MS
+        val startMs = System.currentTimeMillis()
+        var pausedMs = 0L
+
+        while (!cancelFlag.get() && myGen == generation.get()) {
+            if (playbackPaused.get()) {
+                Thread.sleep(DRAIN_POLL_MS)
+                pausedMs += DRAIN_POLL_MS
+                continue
+            }
+            val headFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten)
+            if (headFrames >= totalFramesWritten) {
+                break
+            }
+            val activeElapsed = System.currentTimeMillis() - startMs - pausedMs
+            if (activeElapsed >= drainTimeoutMs) {
+                Log.w(TAG, "sonnx AudioTrack drain timeout after ${activeElapsed}ms (head=$headFrames/$totalFramesWritten)")
+                break
+            }
+            Thread.sleep(DRAIN_POLL_MS)
+        }
+        // Small safety tail so hardware DAC buffer finishes emitting the final syllable
+        if (!cancelFlag.get() && myGen == generation.get()) {
+            runCatching { Thread.sleep(60L) }
+        }
+        pausedMs
+    }
+
+    private fun releaseTrackQuietly(track: AudioTrack) {
         if (activeAudioTrack === track) activeAudioTrack = null
+        runCatching {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING || track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                track.stop()
+            }
+        }
+        runCatching { track.release() }
     }
 
     private fun startPrefetchIfPossible(
@@ -664,7 +805,6 @@ class SherpaTtsEngine(context: Context) {
             scope.async(Dispatchers.IO) {
                 if (cancelFlag.get() || myGen != generation.get()) return@async null
                 try {
-                    // Ensure complete asset extraction (especially espeak-ng-data) before first load
                     ensureBundledModelSyncedBlocking(bundle.modelDir.name)
                     val resolvedDataDir = if (bundle.isMmsModel) {
                         null
@@ -701,9 +841,18 @@ class SherpaTtsEngine(context: Context) {
 
     /**
      * Immediately cancels ALL `sonnx` work mid-sentence across all segments, threads, and `AudioTrack`.
+     * Logs traceable reason + caller and `TTS CUT` if a reply was actively playing.
      */
-    fun stopSpeaking() {
+    fun stopSpeaking(reason: String = "unspecified", caller: String = "unknown") {
+        val wasPlaying = activeAudioStarted && !activeCompletedNormally && activeJob?.isActive == true
+        if (wasPlaying) {
+            val playedMs = if (activeReplyStartMs > 0L) (System.currentTimeMillis() - activeReplyStartMs).coerceAtLeast(0L) else 0L
+            Log.w(TAG, "TTS CUT reason=$reason caller=$caller engine=sonnx played=${playedMs}ms expected=${activeExpectedDurationMs}ms")
+        } else {
+            Log.d(TAG, "sonnx stopSpeaking reason=$reason caller=$caller (active=$wasPlaying)")
+        }
         cancelFlag.set(true)
+        playbackPaused.set(false)
         generation.incrementAndGet()
         backend.cancelActiveSynthesis()
         stopActivePlaybackOnly()
@@ -716,7 +865,7 @@ class SherpaTtsEngine(context: Context) {
         activeAudioTrack = null
         if (track != null) {
             runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING || track.playState == AudioTrack.PLAYSTATE_PAUSED) {
                     track.pause()
                     track.flush()
                 }
@@ -774,12 +923,17 @@ class SherpaTtsEngine(context: Context) {
         return info.lowMemory || info.availMem < LOW_RAM_THRESHOLD_BYTES
     }
 
+    private data class WriteOutcome(val ok: Boolean, val framesWritten: Long, val pausedMs: Long)
+
     private fun createStreamingTrack(sampleRate: Int): AudioTrack? {
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(8192)
+        // Buffer at least 2 seconds of 16-bit mono PCM (sampleRate * 2 bytes/frame * 2 s)
+        val twoSecondBufBytes = sampleRate * 2 * 2
+        val targetBufBytes = maxOf(minBuf * 2, twoSecondBufBytes)
         return try {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -795,7 +949,7 @@ class SherpaTtsEngine(context: Context) {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(targetBufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         } catch (t: Throwable) {
@@ -804,12 +958,23 @@ class SherpaTtsEngine(context: Context) {
         }
     }
 
-    private fun writeFloatPcmStreaming(track: AudioTrack, samples: FloatArray, myGen: Int): Boolean {
+    private fun writeFloatPcmStreaming(track: AudioTrack, samples: FloatArray, myGen: Int): WriteOutcome {
         val chunkSize = 2048
         val pcmChunk = ShortArray(chunkSize)
         var offset = 0
+        var totalWritten = 0L
+        var pausedMs = 0L
         while (offset < samples.size) {
-            if (cancelFlag.get() || myGen != generation.get()) return false
+            if (cancelFlag.get() || myGen != generation.get()) {
+                return WriteOutcome(ok = false, framesWritten = totalWritten, pausedMs = pausedMs)
+            }
+            while (playbackPaused.get()) {
+                if (cancelFlag.get() || myGen != generation.get()) {
+                    return WriteOutcome(ok = false, framesWritten = totalWritten, pausedMs = pausedMs)
+                }
+                Thread.sleep(DRAIN_POLL_MS)
+                pausedMs += DRAIN_POLL_MS
+            }
             val count = minOf(chunkSize, samples.size - offset)
             for (i in 0 until count) {
                 pcmChunk[i] = (samples[offset + i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
@@ -817,11 +982,12 @@ class SherpaTtsEngine(context: Context) {
             val written = track.write(pcmChunk, 0, count)
             if (written < 0) {
                 Log.w(TAG, "AudioTrack.write error=$written")
-                return false
+                return WriteOutcome(ok = false, framesWritten = totalWritten, pausedMs = pausedMs)
             }
+            totalWritten += written
             offset += count
         }
-        return true
+        return WriteOutcome(ok = true, framesWritten = totalWritten, pausedMs = pausedMs)
     }
 
     private fun resampleLinear(input: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
@@ -840,7 +1006,7 @@ class SherpaTtsEngine(context: Context) {
     }
 
     fun release() {
-        stopSpeaking()
+        stopSpeaking(reason = "engine_release", caller = "SherpaTtsEngine.release")
         backend.releaseAll()
         scope.cancel()
     }
@@ -860,6 +1026,10 @@ class SherpaTtsEngine(context: Context) {
         private const val MODELS_DIR_NAME = "tts_models"
         internal const val ESPEAK_DIR_NAME = "espeak-ng-data"
         private const val LOW_RAM_THRESHOLD_BYTES = 900L * 1024L * 1024L
+        private const val STREAM_CHUNK_MAX_WORDS = 12
+        private const val DRAIN_POLL_MS = 25L
+        private const val DRAIN_TIMEOUT_EXTRA_MS = 1_000L
+        private const val DUCK_VOLUME = 0.25f
 
         internal fun countFilesRecursive(dir: File?): Int {
             if (dir == null || !dir.isDirectory) return 0

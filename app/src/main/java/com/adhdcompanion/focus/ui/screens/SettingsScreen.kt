@@ -107,6 +107,7 @@ import com.adhdcompanion.focus.jarvis.JarvisForegroundService
 import com.adhdcompanion.focus.jarvis.PinVerifyResult
 import com.adhdcompanion.focus.model.ExamCategoryCatalog
 import com.adhdcompanion.focus.tts.SpeechManager
+import com.adhdcompanion.focus.tts.SpeechifyVoice
 import com.adhdcompanion.focus.tts.TtsManager
 import com.adhdcompanion.focus.util.DebugLogExporter
 import com.adhdcompanion.focus.ui.components.AmoledCard
@@ -196,6 +197,7 @@ fun SettingsScreen(
     var autoExecuteMode by remember { mutableStateOf(prefs.autoExecuteMode) }
     var continuousVoiceEnabled by remember { mutableStateOf(prefs.continuousVoiceEnabled) }
     var sttLanguageMode by remember { mutableStateOf(prefs.sttLanguageMode) }
+    var bargeInByVoiceEnabled by remember { mutableStateOf(prefs.bargeInByVoiceEnabled) }
     var callSpeakerphoneEnabled by remember { mutableStateOf(prefs.callSpeakerphoneEnabled) }
     var captureTicksEnabled by remember { mutableStateOf(prefs.captureTicksEnabled) }
     var debugReadoutEnabled by remember { mutableStateOf(prefs.debugReadoutEnabled) }
@@ -209,6 +211,10 @@ fun SettingsScreen(
     var speechifyVoiceId by remember { mutableStateOf(prefs.speechifyVoiceId.orEmpty()) }
     var speechifyModel by remember { mutableStateOf(prefs.speechifyModel) }
     var speechifyKeyVisible by remember { mutableStateOf(false) }
+    var isLoadingSpeechifyVoices by remember { mutableStateOf(false) }
+    var speechifyVoices by remember { mutableStateOf<List<SpeechifyVoice>>(emptyList()) }
+    var speechifyVoicesError by remember { mutableStateOf<String?>(null) }
+    var showSpeechifyVoicesDialog by remember { mutableStateOf(false) }
     var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
     var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
     var cloudTtsKeyVisible by remember { mutableStateOf(false) }
@@ -1076,9 +1082,9 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val langOptions = listOf(
-                            SecurePrefsManager.STT_LANG_AUTO to "Auto (EN+ML)",
+                            SecurePrefsManager.STT_LANG_EN to "English",
                             SecurePrefsManager.STT_LANG_ML to "Malayalam",
-                            SecurePrefsManager.STT_LANG_EN to "English"
+                            SecurePrefsManager.STT_LANG_AUTO to "Auto (EN+ML)"
                         )
                         langOptions.forEach { (mode, label) ->
                             FilterChip(
@@ -1095,6 +1101,50 @@ fun SettingsScreen(
                                     .testTag("stt_lang_chip_$mode")
                             )
                         }
+                    }
+                    if (sttLanguageMode == SecurePrefsManager.STT_LANG_AUTO) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Auto can mishear short clips",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnAmoledMuted,
+                            modifier = Modifier.testTag("stt_auto_hint")
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
+                    Spacer(Modifier.height(14.dp))
+
+                    // Interrupt by voice (barge-in) toggle — default OFF
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Interrupt by voice",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Default OFF. Only interrupts after 800 ms guard if energy stays high for 600 ms.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = bargeInByVoiceEnabled,
+                            onCheckedChange = { enabled ->
+                                bargeInByVoiceEnabled = enabled
+                                prefs.bargeInByVoiceEnabled = enabled
+                                JarvisForegroundService.setBargeInByVoiceEnabled(context, enabled)
+                            },
+                            modifier = Modifier.testTag("barge_in_voice_switch")
+                        )
                     }
 
                     Spacer(Modifier.height(14.dp))
@@ -1636,6 +1686,99 @@ fun SettingsScreen(
                             .testTag("speechify_voice_id_input")
                     )
                     Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (isLoadingSpeechifyVoices) return@OutlinedButton
+                            isLoadingSpeechifyVoices = true
+                            speechifyVoicesError = null
+                            scope.launch {
+                                val res = container.ttsManager.fetchSpeechifyVoices(speechifyApiKey)
+                                isLoadingSpeechifyVoices = false
+                                res.onSuccess { list ->
+                                    speechifyVoices = list
+                                    if (list.isEmpty()) {
+                                        speechifyVoicesError = "Speechify returned 0 voices for this key."
+                                    } else {
+                                        showSpeechifyVoicesDialog = true
+                                    }
+                                }.onFailure { err ->
+                                    speechifyVoicesError = err.message ?: err.javaClass.simpleName
+                                }
+                            }
+                        },
+                        enabled = !isLoadingSpeechifyVoices,
+                        border = BorderStroke(0.75.dp, AmoledOutline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speechify_load_voices_button")
+                    ) {
+                        if (isLoadingSpeechifyVoices) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Loading voices…", color = OnAmoled)
+                        } else {
+                            Text("Load voices", color = OnAmoled)
+                        }
+                    }
+                    speechifyVoicesError?.let { errText ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = errText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FocusCoral,
+                            modifier = Modifier.testTag("speechify_voices_error")
+                        )
+                    }
+                    if (showSpeechifyVoicesDialog && speechifyVoices.isNotEmpty()) {
+                        AlertDialog(
+                            onDismissRequest = { showSpeechifyVoicesDialog = false },
+                            title = { Text("Select Speechify voice") },
+                            text = {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(320.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    speechifyVoices.forEach { voice ->
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (speechifyVoiceId == voice.id) FocusEmeraldDim else AmoledSurfaceElevated,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    speechifyVoiceId = voice.id
+                                                    prefs.speechifyVoiceId = voice.id
+                                                    voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
+                                                    showSpeechifyVoicesDialog = false
+                                                }
+                                        ) {
+                                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                                Text(
+                                                    text = if (voice.locale.isNotBlank()) "${voice.displayName} (${voice.locale})" else voice.displayName,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = OnAmoled,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Text(
+                                                    text = voice.id,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = OnAmoledMuted
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showSpeechifyVoicesDialog = false }) {
+                                    Text("Close")
+                                }
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = speechifyModel,
                         onValueChange = {
@@ -1930,6 +2073,8 @@ fun SettingsScreen(
                     prefs.groqApiKey = groqApiKey.trim().ifBlank { null }
                     prefs.geminiApiKey = apiKey.trim().ifBlank { null }
                     prefs.sttLanguageMode = sttLanguageMode
+                    prefs.bargeInByVoiceEnabled = bargeInByVoiceEnabled
+                    JarvisForegroundService.setBargeInByVoiceEnabled(context, bargeInByVoiceEnabled)
                     prefs.captureTicksEnabled = captureTicksEnabled
                     prefs.debugReadoutEnabled = debugReadoutEnabled
                     prefs.allowSpeechRecognizerFallback = allowSpeechRecognizerFallback

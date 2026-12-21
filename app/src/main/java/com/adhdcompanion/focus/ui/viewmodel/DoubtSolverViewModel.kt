@@ -433,7 +433,7 @@ class DoubtSolverViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun stopSpeaking() {
-        container.speechManager.stop()
+        container.speechManager.stop(reason = "user_stop", caller = "DoubtSolverViewModel.stopSpeaking")
         _uiState.value = _uiState.value.copy(isSpeaking = false)
     }
 

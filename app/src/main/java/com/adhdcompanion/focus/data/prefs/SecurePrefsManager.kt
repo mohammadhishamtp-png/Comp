@@ -135,16 +135,21 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_JARVIS_CONTINUOUS_VOICE, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_CONTINUOUS_VOICE, value).apply()
 
-    /** Voice STT language mode: "auto" (English + Malayalam), "ml" (Malayalam), or "en" (English). */
+    /** Voice STT language mode: "en" (default), "auto" (English + Malayalam), or "ml" (Malayalam). */
     var sttLanguageMode: String
-        get() = prefs.getString(KEY_STT_LANGUAGE_MODE, STT_LANG_AUTO) ?: STT_LANG_AUTO
+        get() = prefs.getString(KEY_STT_LANGUAGE_MODE, STT_LANG_EN) ?: STT_LANG_EN
         set(value) {
             val normalized = when (value) {
                 STT_LANG_ML, STT_LANG_EN, STT_LANG_AUTO -> value
-                else -> STT_LANG_AUTO
+                else -> STT_LANG_EN
             }
             prefs.edit().putString(KEY_STT_LANGUAGE_MODE, normalized).apply()
         }
+
+    /** Optional voice barge-in during TTS playback ("Interrupt by voice"). Default OFF. */
+    var bargeInByVoiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BARGE_IN_BY_VOICE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_BARGE_IN_BY_VOICE_ENABLED, value).apply()
 
     var callSpeakerphoneEnabled: Boolean
         get() = prefs.getBoolean(KEY_CALL_SPEAKERPHONE, true)
@@ -321,6 +326,7 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_DEBUG_READOUT_ENABLED = "jarvis_debug_readout_enabled"
         private const val KEY_ALLOW_SR_FALLBACK = "jarvis_allow_sr_fallback"
         private const val KEY_WHISPER_APP_PROMPT_ENABLED = "jarvis_whisper_app_prompt_enabled"
+        private const val KEY_BARGE_IN_BY_VOICE_ENABLED = "jarvis_barge_in_by_voice_enabled"
         private const val KEY_TTS_ENGINE_MODE = "jarvis_tts_engine_mode"
         private const val KEY_PREFER_NEURAL_CLOUD_TTS = "jarvis_prefer_neural_cloud_tts"
         private const val KEY_SPEECHIFY_ENABLED = "jarvis_speechify_enabled"
