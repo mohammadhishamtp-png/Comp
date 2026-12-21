@@ -1,6 +1,9 @@
 package com.adhdcompanion.focus.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -58,6 +61,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -103,6 +108,7 @@ import com.adhdcompanion.focus.jarvis.PinVerifyResult
 import com.adhdcompanion.focus.model.ExamCategoryCatalog
 import com.adhdcompanion.focus.tts.SpeechManager
 import com.adhdcompanion.focus.tts.TtsManager
+import com.adhdcompanion.focus.util.DebugLogExporter
 import com.adhdcompanion.focus.ui.components.AmoledCard
 import com.adhdcompanion.focus.ui.components.ExamCategoryPickerSheet
 import com.adhdcompanion.focus.ui.components.KairosCompactMark
@@ -140,6 +146,7 @@ fun SettingsScreen(
     val prefs = container.prefs
     val scheduler = remember { AlarmScheduler(context) }
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val currentUser = container.authManager.currentUser
 
     val initialParts = remember {
@@ -353,6 +360,11 @@ fun SettingsScreen(
     val accessibilityEnabled = FocusBlockerAccessibilityService.isServiceEnabled(context)
     val lockEval = container.focusLockManager.evaluateNow()
 
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AmoledBlack)
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1327,6 +1339,81 @@ fun SettingsScreen(
                         }
                     }
 
+                    Spacer(Modifier.height(10.dp))
+                    var isExportingLogs by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (isExportingLogs) return@OutlinedButton
+                                isExportingLogs = true
+                                scope.launch {
+                                    val result = DebugLogExporter.collectFilteredLogs(context)
+                                    isExportingLogs = false
+                                    when {
+                                        result.errorMessage != null -> {
+                                            snackbarHostState.showSnackbar("Logcat failed: ${result.errorMessage}")
+                                        }
+                                        result.lineCount == 0 || result.text.isBlank() -> {
+                                            snackbarHostState.showSnackbar("No matching Kairos logs returned by logcat.")
+                                        }
+                                        else -> {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Kairos Logs", result.text))
+                                            snackbarHostState.showSnackbar("Copied ${result.lineCount} lines")
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !isExportingLogs,
+                            border = BorderStroke(0.75.dp, AmoledOutline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("copy_logs_button")
+                        ) {
+                            Text("Copy logs", style = MaterialTheme.typography.labelMedium, color = OnAmoled)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (isExportingLogs) return@OutlinedButton
+                                isExportingLogs = true
+                                scope.launch {
+                                    val result = DebugLogExporter.collectFilteredLogs(context)
+                                    isExportingLogs = false
+                                    when {
+                                        result.errorMessage != null -> {
+                                            snackbarHostState.showSnackbar("Logcat failed: ${result.errorMessage}")
+                                        }
+                                        result.lineCount == 0 || result.text.isBlank() -> {
+                                            snackbarHostState.showSnackbar("No matching Kairos logs returned by logcat.")
+                                        }
+                                        else -> {
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_SUBJECT, "Kairos debug logs (${result.lineCount} lines)")
+                                                putExtra(Intent.EXTRA_TEXT, result.text)
+                                            }
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(shareIntent, "Share Kairos logs"))
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar("Share failed: ${err.message ?: "no handler"}")
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !isExportingLogs,
+                            border = BorderStroke(0.75.dp, AmoledOutline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("share_logs_button")
+                        ) {
+                            Text("Share logs", style = MaterialTheme.typography.labelMedium, color = OnAmoled)
+                        }
+                    }
+
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1807,6 +1894,14 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(40.dp))
         }
+    }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .testTag("settings_snackbar_host")
+        )
     }
 
     if (showCategorySheet) {

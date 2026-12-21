@@ -28,6 +28,7 @@ import com.adhdcompanion.focus.R
 import com.adhdcompanion.focus.data.ai.ActionRouteResult
 import com.adhdcompanion.focus.data.ai.AiModelConfig
 import com.adhdcompanion.focus.memory.MemoryFastPath
+import com.adhdcompanion.focus.tts.BilingualTextSplitter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,11 +48,11 @@ import java.util.concurrent.atomic.AtomicLong
  *   (Silent/DND changes are allowed ONLY in `JarvisActionExecutor.handleSetSilentMode` on explicit
  *   user command.)
  * - Uses [IntentFastPath] BEFORE calling the Groq `ActionRouter` LLM.
- * - Isolates every voice turn with [activeTurnId] so stale STT/LLM/TTS callbacks are dropped.
+ * - If [IntentFastPath] does not match and the transcript has fewer than 2 words, skips the LLM,
+ *   speaks `"I did not catch that"` (or Malayalam if last language was Malayalam), and re-arms.
  * - Tracks [rearmRunnable] and [ttsRearmWatchdog] so a failed/stalled TTS turn never leaves
  *   the listening loop stuck or the mic busy.
- * - Publishes full [SttDiagnostics] to `JarvisAgentBus.debugLine` on EVERY STT outcome
- *   (accepted, too quiet, too short, hallucination filter, empty transcript, HTTP/AudioRecord error).
+ * - Publishes full [SttDiagnostics] (including exact Whisper language & prompt used) to `debugLine`.
  */
 class JarvisForegroundService : Service() {
 
@@ -69,6 +70,9 @@ class JarvisForegroundService : Service() {
 
     @Volatile
     private var lastSttDiagSummary: String = ""
+
+    @Volatile
+    private var lastLanguageWasMalayalam: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -204,8 +208,10 @@ class JarvisForegroundService : Service() {
             when (result) {
                 is WhisperResult.Transcript -> {
                     val langLabel = "w:${result.whisperLangHint ?: "auto"}/${result.fallbackLocale}"
+                    lastLanguageWasMalayalam = result.whisperLangHint == "ml" ||
+                        BilingualTextSplitter.containsMalayalam(result.text)
                     lastSttDiagSummary = result.diagnostics.toDebugSummary()
-                    Log.i(TAG, "Whisper accepted: ${lastSttDiagSummary} ($langLabel)")
+                    Log.i(TAG, "Whisper accepted: $lastSttDiagSummary ($langLabel)")
                     handleRecognizedUtterance(result.text, langLabel, lastSttDiagSummary)
                 }
                 is WhisperResult.FilteredHallucination -> {
@@ -314,7 +320,7 @@ class JarvisForegroundService : Service() {
 
                 Log.i(TAG, "SpeechRecognizer raw transcript=\"$text\" locale=${langSpec.fallbackLocale} confidence=$confidence")
                 if (text.isBlank()) {
-                    val diagLine = "STT raw=\"<empty>\" | engine=sr:${langSpec.fallbackLocale} | empty transcript"
+                    val diagLine = "STT raw=\"<empty>\" | lang=${langSpec.fallbackLocale} | prompt=\"<none>\" | empty transcript"
                     lastSttDiagSummary = diagLine
                     JarvisAgentBus.updateState {
                         it.copy(lastSttRaw = "", lastActionWireName = "sr_empty", debugLine = diagLine)
@@ -327,7 +333,7 @@ class JarvisForegroundService : Service() {
                     text.lowercase(Locale.ROOT).contains(kw)
                 }
                 if (confidence < MIN_CONFIDENCE_SCORE && !isCriticalCommand) {
-                    val diagLine = "STT raw=\"${text.take(60)}\" | engine=sr:${langSpec.fallbackLocale} | conf=$confidence < $MIN_CONFIDENCE_SCORE (low confidence)"
+                    val diagLine = "STT raw=\"${text.take(60)}\" | lang=${langSpec.fallbackLocale} | prompt=\"<none>\" | conf=$confidence < $MIN_CONFIDENCE_SCORE (low confidence)"
                     lastSttDiagSummary = diagLine
                     Log.w(TAG, "Dropped low-confidence transcript: $diagLine")
                     JarvisAgentBus.updateState {
@@ -336,7 +342,9 @@ class JarvisForegroundService : Service() {
                     scheduleRearm(NO_MATCH_BACKOFF_MS)
                     return
                 }
-                val diagLine = "STT raw=\"${text.take(60)}\" | engine=sr:${langSpec.fallbackLocale} | conf=$confidence | accepted"
+                lastLanguageWasMalayalam = langSpec.mode == "ml" ||
+                    BilingualTextSplitter.containsMalayalam(text)
+                val diagLine = "STT raw=\"${text.take(60)}\" | lang=${langSpec.fallbackLocale} | prompt=\"<none>\" | conf=$confidence | accepted"
                 lastSttDiagSummary = diagLine
                 handleRecognizedUtterance(text, "sr:${langSpec.fallbackLocale}", diagLine)
             }
@@ -354,7 +362,7 @@ class JarvisForegroundService : Service() {
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
                     else -> "ERROR_$error"
                 }
-                val diagLine = "STT raw=\"<empty>\" | engine=sr:${langSpec.fallbackLocale} | $errLabel"
+                val diagLine = "STT raw=\"<empty>\" | lang=${langSpec.fallbackLocale} | prompt=\"<none>\" | $errLabel"
                 lastSttDiagSummary = diagLine
                 Log.w(TAG, "SpeechRecognizer error: $diagLine")
                 JarvisAgentBus.updateState {
@@ -510,6 +518,28 @@ class JarvisForegroundService : Service() {
                 return@launch
             }
 
+            // 1b. Skip LLM when IntentFastPath didn't match and transcript has fewer than 2 words
+            val wordCount = countWords(utterance)
+            if (wordCount < 2) {
+                val reply = if (lastLanguageWasMalayalam || container.prefs.sttLanguageMode == "ml") {
+                    "എനിക്ക് മനസ്സിലായില്ല."
+                } else {
+                    "I did not catch that."
+                }
+                Log.i(TAG, "Skipped LLM: wordCount=$wordCount < 2 (utterance=\"$utterance\", ml=$lastLanguageWasMalayalam)")
+                JarvisAgentBus.updateState {
+                    it.copy(
+                        isRouting = false,
+                        lastActionWireName = "short_ignored",
+                        lastReply = reply,
+                        debugLine = buildDebugLine(utterance, langLabel, "short_ignored($wordCount w)", reply, sttDiagLine),
+                        statusText = reply
+                    )
+                }
+                speakThenRearm(reply, turnId = turnId, forceLocal = true)
+                return@launch
+            }
+
             // 2. LLM routing via Groq ActionRouter (with rolling buffer + passive memory block)
             val history = container.conversationBuffer.formatForPrompt()
                 .ifBlank { JarvisAgentBus.getFormattedHistory() }
@@ -576,6 +606,13 @@ class JarvisForegroundService : Service() {
                 }
             }
         }
+    }
+
+    private fun countWords(raw: String): Int {
+        return raw.trim()
+            .replace(Regex("[.,!?;:'\"()\\[\\]{}_\\-…]+"), " ")
+            .split(Regex("\\s+"))
+            .count { it.isNotBlank() }
     }
 
     private fun buildDebugLine(
@@ -773,7 +810,7 @@ class JarvisForegroundService : Service() {
     }
 
     companion object {
-        private const val TAG = "JarvisFgService"
+        private const val TAG = "JarvisService"
         private const val CHANNEL_ID = "kairos_jarvis_voice"
         private const val NOTIFICATION_ID = 4207
         const val ACTION_STOP_AGENT = "com.adhdcompanion.focus.ACTION_STOP_AGENT"
