@@ -165,6 +165,11 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_ALLOW_SR_FALLBACK, false)
         set(value) = prefs.edit().putBoolean(KEY_ALLOW_SR_FALLBACK, value).apply()
 
+    /** Optional Whisper prompt built from top 12 installed app labels (EN only, clean clip). Default ON. */
+    var whisperAppPromptEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WHISPER_APP_PROMPT_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_WHISPER_APP_PROMPT_ENABLED, value).apply()
+
     /** Selected TTS engine mode: auto | sonnx | android | custom_http | speechify. */
     var ttsEngineMode: String
         get() = prefs.getString(KEY_TTS_ENGINE_MODE, TTS_ENGINE_AUTO) ?: TTS_ENGINE_AUTO
@@ -202,6 +207,16 @@ class SecurePrefsManager(context: Context) {
     var speechifyVoiceId: String?
         get() = prefs.getString(KEY_SPEECHIFY_VOICE_ID, null)?.trim()?.ifBlank { null }
         set(value) = prefs.edit().putString(KEY_SPEECHIFY_VOICE_ID, value?.trim()?.ifBlank { null }).apply()
+
+    /** Editable Speechify TTS model (default "simba-3.0"; replaces retired "simba-english"). */
+    var speechifyModel: String
+        get() = prefs.getString(KEY_SPEECHIFY_MODEL, DEFAULT_SPEECHIFY_MODEL)?.trim()
+            ?.takeUnless { it.isBlank() || it.equals("simba-english", ignoreCase = true) }
+            ?: DEFAULT_SPEECHIFY_MODEL
+        set(value) = prefs.edit().putString(
+            KEY_SPEECHIFY_MODEL,
+            value.trim().ifBlank { DEFAULT_SPEECHIFY_MODEL }
+        ).apply()
 
     /** Custom HTTP TTS endpoint — defaults to EMPTY. Never pre-filled with Speechify URL. */
     var cloudTtsEndpoint: String?
@@ -241,6 +256,20 @@ class SecurePrefsManager(context: Context) {
     var memoryEnabled: Boolean
         get() = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
+
+    fun getRateLimitCooldownUntil(providerKey: String): Long =
+        prefs.getLong("$KEY_RL_COOLDOWN_PREFIX$providerKey", 0L).coerceAtLeast(0L)
+
+    fun setRateLimitCooldownUntil(providerKey: String, untilMs: Long) {
+        prefs.edit().putLong("$KEY_RL_COOLDOWN_PREFIX$providerKey", untilMs.coerceAtLeast(0L)).apply()
+    }
+
+    fun getRateLimitConsecutive429(providerKey: String): Int =
+        prefs.getInt("$KEY_RL_CONSECUTIVE_PREFIX$providerKey", 0).coerceAtLeast(0)
+
+    fun setRateLimitConsecutive429(providerKey: String, count: Int) {
+        prefs.edit().putInt("$KEY_RL_CONSECUTIVE_PREFIX$providerKey", count.coerceAtLeast(0)).apply()
+    }
 
     fun hasApiKey(): Boolean = !geminiApiKey.isNullOrBlank()
 
@@ -291,12 +320,16 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_CAPTURE_TICKS_ENABLED = "jarvis_capture_ticks_enabled"
         private const val KEY_DEBUG_READOUT_ENABLED = "jarvis_debug_readout_enabled"
         private const val KEY_ALLOW_SR_FALLBACK = "jarvis_allow_sr_fallback"
+        private const val KEY_WHISPER_APP_PROMPT_ENABLED = "jarvis_whisper_app_prompt_enabled"
         private const val KEY_TTS_ENGINE_MODE = "jarvis_tts_engine_mode"
         private const val KEY_PREFER_NEURAL_CLOUD_TTS = "jarvis_prefer_neural_cloud_tts"
         private const val KEY_SPEECHIFY_ENABLED = "jarvis_speechify_enabled"
         private const val KEY_SPEECHIFY_ENDPOINT = "jarvis_speechify_endpoint"
         private const val KEY_SPEECHIFY_API_KEY = "jarvis_speechify_api_key"
         private const val KEY_SPEECHIFY_VOICE_ID = "jarvis_speechify_voice_id"
+        private const val KEY_SPEECHIFY_MODEL = "jarvis_speechify_model"
+        private const val KEY_RL_COOLDOWN_PREFIX = "kairos_rl_cooldown_"
+        private const val KEY_RL_CONSECUTIVE_PREFIX = "kairos_rl_consec429_"
         private const val KEY_CLOUD_TTS_ENDPOINT = "jarvis_cloud_tts_endpoint"
         private const val KEY_CLOUD_TTS_API_KEY = "jarvis_cloud_tts_api_key"
         private const val KEY_FALLBACK_PIN_SALT = "jarvis_fallback_pin_salt"
@@ -331,5 +364,6 @@ class SecurePrefsManager(context: Context) {
 
         const val DEFAULT_SPEECHIFY_ENDPOINT = "https://api.speechify.ai/v1/audio/speech"
         const val SPEECHIFY_STREAM_ENDPOINT = "https://api.speechify.ai/v1/audio/stream"
+        const val DEFAULT_SPEECHIFY_MODEL = "simba-3.0"
     }
 }

@@ -358,13 +358,19 @@ class TtsManager(
                     next("sonnx unavailable")
                     return
                 }
-                Log.i(TAG, "TTS engine chosen: sonnx bilingual (${segments.size} segments, no MP3 cache)")
+                if (isAutoMode && !sherpaTtsEngine.isAnyWarm()) {
+                    Log.i(TAG, "sonnx cold — warming in background and using next engine immediately")
+                    sherpaTtsEngine.warmUpAsync()
+                    next("sonnx warming (cold)")
+                    return
+                }
+                Log.i(TAG, "TTS engine chosen: sonnx bilingual (${segments.size} segments, warm=${sherpaTtsEngine.isAnyWarm()})")
                 audioFocusCoordinator.requestPlaybackFocus(turnId) {
                     if (generation == requestGeneration.get()) {
                         stopSpeaking()
                     }
                 }
-                if (isAutoMode) {
+                if (isAutoMode && !sherpaTtsEngine.isAnyWarm()) {
                     armAutoTimeout("sonnx", generation, settled) { reason -> next(reason) }
                 }
                 val segFallback: (BilingualTextSplitter.ScriptSegment, () -> Unit) -> Unit =
@@ -657,12 +663,13 @@ class TtsManager(
                 if (cleanVoiceId.isBlank() || cleanVoiceId == "default") {
                     throw IOException("Speechify Voice ID is required before synthesis.")
                 }
+                val modelName = prefs.speechifyModel.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_MODEL }
                 mapOf(
                     "input" to text,
                     "voice_id" to cleanVoiceId,
                     "audio_format" to "mp3",
                     "language" to languageCode,
-                    "model" to if (languageCode == "ml-IN") "simba-multilingual" else "simba-english"
+                    "model" to modelName
                 )
             }
             isGoogleCloudTts -> mapOf(
@@ -764,7 +771,7 @@ class TtsManager(
         }.getOrNull()
         return (parsed?.takeIf { it.isNotBlank() } ?: redacted)
             .replace('\n', ' ')
-            .take(120)
+            .take(1000)
     }
 
     fun normalizeSpeechifyEndpoint(raw: String): String {

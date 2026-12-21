@@ -14,6 +14,9 @@ object AiModelConfig {
     /** Backup Groq text & tool-routing model. */
     const val GROQ_BACKUP_MODEL = "openai/gpt-oss-20b"
 
+    /** Gemini audio transcription fallback model when Groq Whisper is rate limited or unavailable. */
+    const val GEMINI_AUDIO_STT_MODEL = "gemini-2.5-flash"
+
     /** Fast Gemini vision / screen-agent step model. */
     const val GEMINI_VISION_FAST_MODEL = "gemini-3.5-flash-lite"
 

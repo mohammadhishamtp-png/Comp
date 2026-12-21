@@ -136,6 +136,29 @@ jobs:
           fi
           ls -lh app/src/main/assets/mobilefacenet.tflite
 
+      - name: Download Vosk Offline English STT Model
+        run: |
+          set -euo pipefail
+          VOSK_DIR="app/src/main/assets/vosk_model_en"
+          VOSK_NAME="vosk-model-small-en-in-0.4"
+          VOSK_ZIP="/tmp/${VOSK_NAME}.zip"
+          VOSK_URL="https://alphacephei.com/vosk/models/${VOSK_NAME}.zip"
+          if [ ! -d "${VOSK_DIR}/am" ] || [ ! -d "${VOSK_DIR}/conf" ]; then
+            echo "Downloading ${VOSK_NAME} from official Alpha Cephei model list..."
+            rm -rf "${VOSK_DIR}" "${VOSK_ZIP}" /tmp/vosk_extract
+            curl -fL --retry 3 -o "${VOSK_ZIP}" "${VOSK_URL}"
+            mkdir -p /tmp/vosk_extract "${VOSK_DIR}"
+            unzip -q "${VOSK_ZIP}" -d /tmp/vosk_extract
+            if [ -d "/tmp/vosk_extract/${VOSK_NAME}" ]; then
+              cp -a "/tmp/vosk_extract/${VOSK_NAME}/." "${VOSK_DIR}/"
+            else
+              cp -a /tmp/vosk_extract/. "${VOSK_DIR}/"
+            fi
+            rm -rf "${VOSK_ZIP}" /tmp/vosk_extract
+          fi
+          test -d "${VOSK_DIR}/am" && test -d "${VOSK_DIR}/conf" && test -d "${VOSK_DIR}/graph"
+          du -sh "${VOSK_DIR}"
+
       - name: Download Sherpa-ONNX (sonnx) AAR & TTS Models
         env:
           GH_TOKEN: ${{ github.token }}

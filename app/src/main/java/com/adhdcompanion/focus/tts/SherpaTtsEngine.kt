@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import com.adhdcompanion.focus.BuildConfig
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +74,8 @@ class SherpaTtsEngine(context: Context) {
 
     @Volatile
     private var selfTestFailureReason: String? = null
+
+    private val warmingInProgress = AtomicBoolean(false)
 
     private val _statusVersion = MutableStateFlow(0)
     val statusVersion: StateFlow<Int> = _statusVersion.asStateFlow()
@@ -304,6 +307,40 @@ class SherpaTtsEngine(context: Context) {
     }
 
     fun hasAnyReadyModel(): Boolean = isReadyForLanguage(false) || isReadyForLanguage(true)
+
+    fun isAnyWarm(): Boolean = isRuntimeLibraryPresent() && !selfTestFailed && backend.isAnyWarm()
+
+    /**
+     * Loads and self-tests the default `sonnx` model in a low-priority background coroutine so
+     * the first reply never stalls on cold start.
+     */
+    fun warmUpAsync() {
+        if (!BuildConfig.ENABLE_SHERPA_ONNX || selfTestFailed || backend.isAnyWarm()) return
+        if (!warmingInProgress.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            try {
+                if (!isRuntimeLibraryPresent()) return@launch
+                val bundle = findModelBundle(isMalayalam = false, requireEspeakFiles = false)
+                    ?: findModelBundle(isMalayalam = true, requireEspeakFiles = false)
+                    ?: return@launch
+                ensureBundledModelSyncedBlocking(bundle.modelDir.name)
+                val resolvedDataDir = if (bundle.isMmsModel) null else File(bundle.modelDir, ESPEAK_DIR_NAME)
+                val ok = backend.warmUp(
+                    modelFile = bundle.modelFile,
+                    tokensFile = bundle.tokensFile,
+                    dataDir = resolvedDataDir,
+                    isMmsModel = bundle.isMmsModel
+                )
+                Log.i(TAG, "sonnx background warm-up finished ok=$ok model=${bundle.displayName}")
+                _statusVersion.value = _statusVersion.value + 1
+            } catch (t: Throwable) {
+                Log.w(TAG, "sonnx background warm-up failed: ${formatThrowable(t)}")
+            } finally {
+                warmingInProgress.set(false)
+            }
+        }
+    }
 
     fun getStatus(): SonnxStatus {
         val compiled = BuildConfig.ENABLE_SHERPA_ONNX
@@ -1131,6 +1168,35 @@ private class ReflectiveSherpaTtsBackend(
         throw NoSuchMethodError(
             "No compatible OfflineTts constructor found for $ttsConfigCls. Available: $availableDesc"
         )
+    }
+
+    override fun isAnyWarm(): Boolean = cachedInstances.isNotEmpty()
+
+    override fun warmUp(
+        modelFile: File,
+        tokensFile: File,
+        dataDir: File?,
+        isMmsModel: Boolean
+    ): Boolean {
+        val key = modelFile.absolutePath
+        val resolvedDataDir = if (isMmsModel) null else dataDir?.absoluteFile
+        if (!modelFile.exists() || modelFile.length() <= 0L) return false
+        if (!tokensFile.exists() || tokensFile.length() <= 0L) return false
+        if (!isMmsModel && (resolvedDataDir == null || !resolvedDataDir.isDirectory || SherpaTtsEngine.countFilesRecursive(resolvedDataDir) <= 0)) {
+            return false
+        }
+        return try {
+            synchronized(instanceLock) {
+                if (!cachedInstances.containsKey(key)) {
+                    cachedInstances[key] = buildOfflineTts(modelFile, tokensFile, resolvedDataDir, isMmsModel)
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            val detail = SherpaTtsEngine.formatThrowable(t)
+            onError("sonnx warm-up failed: $detail")
+            false
+        }
     }
 
     override fun cancelActiveSynthesis() {

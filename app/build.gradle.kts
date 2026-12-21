@@ -118,6 +118,9 @@ dependencies {
     // When absent, SherpaTtsEngine uses its NoOpSherpaTtsBackend fallback and ENABLE_SHERPA_ONNX=false.
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
+    // Offline Vosk STT fallback (small Indian English model downloaded by CI into assets/vosk_model_en/)
+    implementation("com.alphacephei:vosk-android:0.3.75")
+
     // Encrypted local storage for API keys
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 

@@ -49,7 +49,8 @@ sealed interface CapturedUtterance {
         val peakRms: Double,
         val meanRms: Double,
         val noiseFloor: Double,
-        val speechGate: Double
+        val speechGate: Double,
+        val speechFrameRatio: Double
     ) : CapturedUtterance
 
     data class Rejected(
@@ -58,7 +59,8 @@ sealed interface CapturedUtterance {
         val peakRms: Double,
         val meanRms: Double,
         val noiseFloor: Double,
-        val speechGate: Double
+        val speechGate: Double,
+        val speechFrameRatio: Double
     ) : CapturedUtterance
 }
 
@@ -391,6 +393,9 @@ class ContinuousListener(context: Context) {
                     val pcmBytes = speechPcm.toByteArray()
                     val durationMs = (pcmBytes.size.toLong() * 1000L) / (SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
                     val meanRms = if (activeRmsCount > 0) activeRmsSum / activeRmsCount else 0.0
+                    val speechFrameRatio = if (totalSpeechFrames > 0) {
+                        activeRmsCount.toDouble() / totalSpeechFrames.toDouble()
+                    } else 0.0
 
                     // Reset capture state immediately before emitting
                     inSpeech = false
@@ -409,15 +414,8 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate
-                        )
-                        peakRms < floor * REJECT_PEAK_FLOOR_MULTIPLIER -> CapturedUtterance.Rejected(
-                            reason = "too quiet (peak=${peakRms.toInt()} < floor*3=${(floor * REJECT_PEAK_FLOOR_MULTIPLIER).toInt()})",
-                            durationMs = durationMs,
-                            peakRms = peakRms,
-                            meanRms = meanRms,
-                            noiseFloor = floor,
-                            speechGate = gate
+                            speechGate = gate,
+                            speechFrameRatio = speechFrameRatio
                         )
                         durationMs < MIN_UTTERANCE_MS -> CapturedUtterance.Rejected(
                             reason = "too short (${durationMs}ms < ${MIN_UTTERANCE_MS}ms)",
@@ -425,7 +423,26 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate
+                            speechGate = gate,
+                            speechFrameRatio = speechFrameRatio
+                        )
+                        speechFrameRatio < MIN_SPEECH_FRAME_RATIO -> CapturedUtterance.Rejected(
+                            reason = "low speech ratio (${(speechFrameRatio * 100).toInt()}% < ${(MIN_SPEECH_FRAME_RATIO * 100).toInt()}%)",
+                            durationMs = durationMs,
+                            peakRms = peakRms,
+                            meanRms = meanRms,
+                            noiseFloor = floor,
+                            speechGate = gate,
+                            speechFrameRatio = speechFrameRatio
+                        )
+                        peakRms < floor * REJECT_PEAK_FLOOR_MULTIPLIER -> CapturedUtterance.Rejected(
+                            reason = "too quiet (peak=${peakRms.toInt()} < floor*4=${(floor * REJECT_PEAK_FLOOR_MULTIPLIER).toInt()})",
+                            durationMs = durationMs,
+                            peakRms = peakRms,
+                            meanRms = meanRms,
+                            noiseFloor = floor,
+                            speechGate = gate,
+                            speechFrameRatio = speechFrameRatio
                         )
                         else -> CapturedUtterance.Ready(
                             pcmBytes = pcmBytes,
@@ -433,19 +450,21 @@ class ContinuousListener(context: Context) {
                             peakRms = peakRms,
                             meanRms = meanRms,
                             noiseFloor = floor,
-                            speechGate = gate
+                            speechGate = gate,
+                            speechFrameRatio = speechFrameRatio
                         )
                     }
 
                     when (utterance) {
                         is CapturedUtterance.Ready -> Log.i(
                             TAG,
-                            "VAD end READY dur=${durationMs}ms peak=${peakRms.toInt()} mean=${meanRms.toInt()} " +
-                                "floor=${floor.toInt()} gate=${gate.toInt()}"
+                            "VAD end READY dur=${durationMs}ms speech=${(speechFrameRatio * 100).toInt()}% " +
+                                "peak=${peakRms.toInt()} mean=${meanRms.toInt()} floor=${floor.toInt()} gate=${gate.toInt()}"
                         )
                         is CapturedUtterance.Rejected -> Log.i(
                             TAG,
-                            "VAD end REJECTED (${utterance.reason}) dur=${durationMs}ms peak=${peakRms.toInt()} " +
+                            "VAD end REJECTED (${utterance.reason}) dur=${durationMs}ms " +
+                                "speech=${(speechFrameRatio * 100).toInt()}% peak=${peakRms.toInt()} " +
                                 "floor=${floor.toInt()} gate=${gate.toInt()}"
                         )
                     }
@@ -608,14 +627,15 @@ class ContinuousListener(context: Context) {
         private const val START_FLOOR_MULTIPLIER = 2.5
         private const val END_FLOOR_MULTIPLIER = 1.6
         private const val END_GATE_RATIO = 0.6
-        private const val REJECT_PEAK_FLOOR_MULTIPLIER = 3.0
+        private const val REJECT_PEAK_FLOOR_MULTIPLIER = 4.0
+        private const val MIN_SPEECH_FRAME_RATIO = 0.35
 
         private const val START_CONSECUTIVE_FRAMES = 3 // 60 ms
         private const val END_SILENCE_MS = 900
         private const val END_SILENCE_FRAMES = END_SILENCE_MS / FRAME_MS // 45 frames
         private const val MAX_UTTERANCE_MS = 8_000
         private const val MAX_UTTERANCE_FRAMES = MAX_UTTERANCE_MS / FRAME_MS // 400 frames
-        private const val MIN_UTTERANCE_MS = 250L
+        private const val MIN_UTTERANCE_MS = 700L
 
         const val POST_TTS_COOLDOWN_MS = 500L
         private const val BARGE_IN_MS = 300

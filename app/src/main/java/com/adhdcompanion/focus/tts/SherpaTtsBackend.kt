@@ -21,6 +21,15 @@ interface SherpaTtsBackend {
         isCancelled: () -> Boolean
     ): SherpaSynthesizedAudio?
 
+    fun isAnyWarm(): Boolean = false
+
+    fun warmUp(
+        modelFile: File,
+        tokensFile: File,
+        dataDir: File?,
+        isMmsModel: Boolean
+    ): Boolean = false
+
     fun cancelActiveSynthesis()
     fun releaseAll()
 }
@@ -42,6 +51,15 @@ object NoOpSherpaTtsBackend : SherpaTtsBackend {
         keepOnlyOneLoaded: Boolean,
         isCancelled: () -> Boolean
     ): SherpaSynthesizedAudio? = null
+
+    override fun isAnyWarm(): Boolean = false
+
+    override fun warmUp(
+        modelFile: File,
+        tokensFile: File,
+        dataDir: File?,
+        isMmsModel: Boolean
+    ): Boolean = false
 
     override fun cancelActiveSynthesis() = Unit
 

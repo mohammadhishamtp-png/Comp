@@ -1,6 +1,10 @@
 package com.adhdcompanion.focus.data.ai
 
 import android.util.Log
+import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
 enum class RateLimitedProvider(val label: String) {
@@ -19,21 +23,30 @@ data class RateLimitDecision(
 /**
  * Shared rate-limit coordinator for Groq and Gemini calls.
  *
- * Guarantees:
- * - Parses `Retry-After` headers (defaults to 30 s) with exponential backoff up to 120 s.
- * - Enforces a minimum 2 s spacing between uploads per provider.
+ * Phase 1 resilience guarantees:
+ * - Honors `Retry-After` fully up to 60 minutes (3600 s); falls back to exponential backoff
+ *   (30 -> 60 -> 120 -> 240 -> 300 s) when no `Retry-After` header is present.
+ * - Persists cooldown end timestamps in [SecurePrefsManager] so an app restart never hammers APIs.
+ * - Exposes [remainingSecondsFlow] (`StateFlow<Map<RateLimitedProvider, Long>>`) for live UI countdowns.
+ * - Enforces a minimum 2 s spacing between audio uploads per provider.
  * - Tracks rolling 1-hour call counters for the assistant debug panel.
- * - Emits ONE spoken notice (`"Voice service rate limited, waiting N seconds"`) per cooldown
- *   window so Kairos never spams or enters a 429 retry loop.
+ * - Emits ONE spoken notice per cooldown window so Kairos never spams or loops.
  */
 class RateLimitManager(
+    private val prefs: SecurePrefsManager? = null,
     private val minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
     private val baseBackoffSec: Long = DEFAULT_BASE_BACKOFF_SEC,
-    private val maxBackoffSec: Long = MAX_BACKOFF_SEC,
+    private val maxExpBackoffSec: Long = DEFAULT_MAX_EXP_BACKOFF_SEC,
+    private val maxRetryAfterSec: Long = MAX_RETRY_AFTER_SEC,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
     private val lock = Any()
     private val states = ConcurrentHashMap<RateLimitedProvider, ProviderState>()
+
+    private val _remainingSecondsFlow = MutableStateFlow(
+        RateLimitedProvider.entries.associateWith { 0L }
+    )
+    val remainingSecondsFlow: StateFlow<Map<RateLimitedProvider, Long>> = _remainingSecondsFlow.asStateFlow()
 
     private class ProviderState {
         var cooldownUntilMs: Long = 0L
@@ -43,12 +56,33 @@ class RateLimitManager(
         val hourlyTimestamps = ArrayDeque<Long>()
     }
 
+    init {
+        // Hydrate persisted cooldowns immediately so app restarts honor active Retry-After windows.
+        val now = clock()
+        RateLimitedProvider.entries.forEach { provider ->
+            val st = stateFor(provider)
+            if (prefs != null) {
+                val persistedUntil = prefs.getRateLimitCooldownUntil(provider.label)
+                if (persistedUntil > now) {
+                    st.cooldownUntilMs = persistedUntil
+                    st.consecutive429s = prefs.getRateLimitConsecutive429(provider.label)
+                    val rem = ((persistedUntil - now + 999L) / 1000L).coerceAtLeast(1L)
+                    Log.i(TAG, "Restored persisted cooldown for ${provider.label}: ${rem}s remaining")
+                } else if (persistedUntil > 0L) {
+                    prefs.setRateLimitCooldownUntil(provider.label, 0L)
+                    prefs.setRateLimitConsecutive429(provider.label, 0)
+                }
+            }
+        }
+        publishRemainingSeconds(now)
+    }
+
     private fun stateFor(provider: RateLimitedProvider): ProviderState =
         states.getOrPut(provider) { ProviderState() }
 
     /**
      * Checks whether a cloud upload/request is allowed right now.
-     * Reserves the minimum-interval slot when allowed.
+     * Reserves the minimum-interval slot when [enforceMinInterval] is true.
      */
     fun tryAcquire(
         provider: RateLimitedProvider,
@@ -56,7 +90,7 @@ class RateLimitManager(
         enforceMinInterval: Boolean = true
     ): RateLimitDecision {
         val now = clock()
-        synchronized(lock) {
+        val decision = synchronized(lock) {
             val st = stateFor(provider)
             pruneHourly(st, now)
 
@@ -67,92 +101,118 @@ class RateLimitManager(
                     st.noticeEmittedForCooldownUntilMs = st.cooldownUntilMs
                 }
                 val notice = if (shouldAnnounce) {
-                    "Voice service rate limited, waiting $waitSec seconds."
+                    "${provider.label.replaceFirstChar { it.uppercaseChar() }} rate limited for ${formatDuration(waitSec)}."
                 } else null
-                return RateLimitDecision(
+                RateLimitDecision(
                     allowed = false,
                     retryAfterSeconds = waitSec,
                     shouldAnnounceNotice = shouldAnnounce,
                     noticeText = notice,
                     reason = "${provider.label} 429 cooldown (${waitSec}s left)"
                 )
-            }
-
-            if (enforceMinInterval) {
-                val sinceLast = now - st.lastUploadAtMs
-                if (st.lastUploadAtMs > 0L && sinceLast < minIntervalMs) {
-                    val waitSec = ((minIntervalMs - sinceLast + 999L) / 1000L).coerceAtLeast(1L)
-                    return RateLimitDecision(
-                        allowed = false,
-                        retryAfterSeconds = waitSec,
-                        shouldAnnounceNotice = false,
-                        noticeText = null,
-                        reason = "${provider.label} min-interval (${minIntervalMs}ms)"
-                    )
+            } else if (enforceMinInterval && st.lastUploadAtMs > 0L && (now - st.lastUploadAtMs) < minIntervalMs) {
+                val waitSec = ((minIntervalMs - (now - st.lastUploadAtMs) + 999L) / 1000L).coerceAtLeast(1L)
+                RateLimitDecision(
+                    allowed = false,
+                    retryAfterSeconds = waitSec,
+                    shouldAnnounceNotice = false,
+                    noticeText = null,
+                    reason = "${provider.label} min-interval (${minIntervalMs}ms)"
+                )
+            } else {
+                if (enforceMinInterval) {
+                    st.lastUploadAtMs = now
                 }
-                st.lastUploadAtMs = now
+                if (consumeHourlySlot) {
+                    st.hourlyTimestamps.addLast(now)
+                }
+                RateLimitDecision(allowed = true)
             }
-
-            if (consumeHourlySlot) {
-                st.hourlyTimestamps.addLast(now)
-            }
-            return RateLimitDecision(allowed = true)
         }
+        publishRemainingSeconds(now)
+        return decision
     }
 
     fun isCoolingDown(provider: RateLimitedProvider): Boolean {
         val now = clock()
-        synchronized(lock) {
-            return now < stateFor(provider).cooldownUntilMs
+        return synchronized(lock) {
+            now < stateFor(provider).cooldownUntilMs
         }
     }
 
     fun remainingCooldownSeconds(provider: RateLimitedProvider): Long {
         val now = clock()
-        synchronized(lock) {
+        return synchronized(lock) {
             val rem = stateFor(provider).cooldownUntilMs - now
-            return if (rem <= 0L) 0L else ((rem + 999L) / 1000L).coerceAtLeast(1L)
+            if (rem <= 0L) 0L else ((rem + 999L) / 1000L).coerceAtLeast(1L)
         }
     }
 
+    /** Refreshes [remainingSecondsFlow] for live countdown tickers. */
+    fun refreshCooldowns() {
+        val now = clock()
+        synchronized(lock) {
+            RateLimitedProvider.entries.forEach { provider ->
+                val st = stateFor(provider)
+                if (st.cooldownUntilMs > 0L && now >= st.cooldownUntilMs) {
+                    st.cooldownUntilMs = 0L
+                    prefs?.setRateLimitCooldownUntil(provider.label, 0L)
+                }
+            }
+        }
+        publishRemainingSeconds(now)
+    }
+
     /**
-     * Records a successful response, resetting the exponential 429 backoff counter.
+     * Records a successful response, clearing persisted consecutive-429 backoff.
      */
     fun recordSuccess(provider: RateLimitedProvider) {
+        val now = clock()
         synchronized(lock) {
             val st = stateFor(provider)
             st.consecutive429s = 0
+            if (st.cooldownUntilMs <= now) {
+                st.cooldownUntilMs = 0L
+                prefs?.setRateLimitCooldownUntil(provider.label, 0L)
+            }
+            prefs?.setRateLimitConsecutive429(provider.label, 0)
         }
+        publishRemainingSeconds(now)
     }
 
     /**
      * Records an HTTP 429 response.
-     * Parses `Retry-After` seconds if present; otherwise applies exponential backoff (30 -> 60 -> 120 s).
-     * Returns whether this cooldown should be spoken once to the user and the wait duration in seconds.
+     * Honors `Retry-After` seconds fully (capped at 60 min = 3600 s); otherwise applies
+     * exponential backoff (30 -> 60 -> 120 -> 240 -> 300 s). Persists cooldown end time.
      */
     fun recordRateLimited(provider: RateLimitedProvider, retryAfterHeader: String?): RateLimitDecision {
         val now = clock()
-        val parsedSec = retryAfterHeader?.trim()?.toLongOrNull()?.takeIf { it > 0L }
-        synchronized(lock) {
+        val parsedSec = parseRetryAfterSeconds(retryAfterHeader)
+        val decision = synchronized(lock) {
             val st = stateFor(provider)
             pruneHourly(st, now)
             st.consecutive429s += 1
-            val expSec = (baseBackoffSec shl (st.consecutive429s - 1).coerceAtMost(4)).coerceAtMost(maxBackoffSec)
-            val waitSec = (parsedSec ?: expSec).coerceIn(1L, maxBackoffSec)
+            val expSec = (baseBackoffSec shl (st.consecutive429s - 1).coerceAtMost(4))
+                .coerceAtMost(maxExpBackoffSec)
+            val waitSec = (parsedSec ?: expSec).coerceIn(1L, maxRetryAfterSec)
             st.cooldownUntilMs = now + waitSec * 1000L
+            prefs?.setRateLimitCooldownUntil(provider.label, st.cooldownUntilMs)
+            prefs?.setRateLimitConsecutive429(provider.label, st.consecutive429s)
+
             val shouldAnnounce = st.noticeEmittedForCooldownUntilMs != st.cooldownUntilMs
             if (shouldAnnounce) {
                 st.noticeEmittedForCooldownUntilMs = st.cooldownUntilMs
             }
             val notice = if (shouldAnnounce) {
-                "Voice service rate limited, waiting $waitSec seconds."
+                "${provider.label.replaceFirstChar { it.uppercaseChar() }} rate limited for ${formatDuration(waitSec)}."
             } else null
+
             Log.w(
                 TAG,
                 "429 recorded for ${provider.label}: retryAfter=${retryAfterHeader ?: "<none>"} " +
-                    "backoff=${waitSec}s consecutive=${st.consecutive429s} hourly=${st.hourlyTimestamps.size}"
+                    "wait=${waitSec}s consecutive=${st.consecutive429s} hourly=${st.hourlyTimestamps.size}"
             )
-            return RateLimitDecision(
+            RateLimitDecision(
                 allowed = false,
                 retryAfterSeconds = waitSec,
                 shouldAnnounceNotice = shouldAnnounce,
@@ -160,25 +220,53 @@ class RateLimitManager(
                 reason = "${provider.label} HTTP 429 (waiting ${waitSec}s)"
             )
         }
+        publishRemainingSeconds(now)
+        return decision
     }
 
     fun getHourlyCount(provider: RateLimitedProvider): Int {
         val now = clock()
-        synchronized(lock) {
+        return synchronized(lock) {
             val st = stateFor(provider)
             pruneHourly(st, now)
-            return st.hourlyTimestamps.size
+            st.hourlyTimestamps.size
         }
     }
 
     fun debugSummary(): String {
         val now = clock()
-        synchronized(lock) {
+        return synchronized(lock) {
             val groq = stateFor(RateLimitedProvider.GROQ).also { pruneHourly(it, now) }
             val gemini = stateFor(RateLimitedProvider.GEMINI).also { pruneHourly(it, now) }
             val groqCd = if (now < groq.cooldownUntilMs) "${((groq.cooldownUntilMs - now + 999L) / 1000L)}s" else "ok"
             val gemCd = if (now < gemini.cooldownUntilMs) "${((gemini.cooldownUntilMs - now + 999L) / 1000L)}s" else "ok"
-            return "groq=${groq.hourlyTimestamps.size}/h($groqCd) gemini=${gemini.hourlyTimestamps.size}/h($gemCd)"
+            "groq=${groq.hourlyTimestamps.size}/h($groqCd) gemini=${gemini.hourlyTimestamps.size}/h($gemCd)"
+        }
+    }
+
+    private fun publishRemainingSeconds(now: Long) {
+        val snapshot = synchronized(lock) {
+            RateLimitedProvider.entries.associateWith { provider ->
+                val rem = stateFor(provider).cooldownUntilMs - now
+                if (rem <= 0L) 0L else ((rem + 999L) / 1000L).coerceAtLeast(1L)
+            }
+        }
+        _remainingSecondsFlow.value = snapshot
+    }
+
+    private fun parseRetryAfterSeconds(header: String?): Long? {
+        val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        // Numeric delta-seconds (integer or decimal like "864.2")
+        raw.toDoubleOrNull()?.let { sec ->
+            if (sec > 0.0) return kotlin.math.ceil(sec).toLong()
+        }
+        return null
+    }
+
+    private fun formatDuration(totalSec: Long): String {
+        return when {
+            totalSec >= 120L -> "${(totalSec + 59L) / 60L} minutes"
+            else -> "$totalSec seconds"
         }
     }
 
@@ -193,7 +281,8 @@ class RateLimitManager(
         private const val TAG = "KairosDebug"
         const val DEFAULT_MIN_INTERVAL_MS = 2_000L
         const val DEFAULT_BASE_BACKOFF_SEC = 30L
-        const val MAX_BACKOFF_SEC = 120L
+        const val DEFAULT_MAX_EXP_BACKOFF_SEC = 300L
+        const val MAX_RETRY_AFTER_SEC = 3_600L // Honor Retry-After up to 60 minutes
         private const val ONE_HOUR_MS = 60L * 60L * 1000L
     }
 }

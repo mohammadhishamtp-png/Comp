@@ -217,6 +217,25 @@ fun DoubtSolverScreen(container: AppContainer) {
 
                 val displayReply = state.jarvisLastReply ?: agentState.lastReply
                 val displayAction = state.jarvisLastAction?.wireName ?: agentState.lastActionWireName
+                val sttBanner = agentState.sttBannerMessage
+                if (!sttBanner.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("jarvis_stt_banner")
+                    ) {
+                        Text(
+                            text = sttBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
                 if (agentState.isScreenAgentRunning) {
                     Spacer(Modifier.height(8.dp))
                     Text(

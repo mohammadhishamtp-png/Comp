@@ -200,12 +200,14 @@ fun SettingsScreen(
     var captureTicksEnabled by remember { mutableStateOf(prefs.captureTicksEnabled) }
     var debugReadoutEnabled by remember { mutableStateOf(prefs.debugReadoutEnabled) }
     var allowSpeechRecognizerFallback by remember { mutableStateOf(prefs.allowSpeechRecognizerFallback) }
+    var whisperAppPromptEnabled by remember { mutableStateOf(prefs.whisperAppPromptEnabled) }
     var ttsEngineMode by remember { mutableStateOf(prefs.ttsEngineMode) }
     var preferNeuralCloudTts by remember { mutableStateOf(prefs.preferNeuralCloudTts) }
     var speechifyEnabled by remember { mutableStateOf(prefs.speechifyEnabled) }
     var speechifyEndpoint by remember { mutableStateOf(prefs.speechifyEndpoint.orEmpty()) }
     var speechifyApiKey by remember { mutableStateOf(prefs.speechifyApiKey.orEmpty()) }
     var speechifyVoiceId by remember { mutableStateOf(prefs.speechifyVoiceId.orEmpty()) }
+    var speechifyModel by remember { mutableStateOf(prefs.speechifyModel) }
     var speechifyKeyVisible by remember { mutableStateOf(false) }
     var cloudTtsEndpoint by remember { mutableStateOf(prefs.cloudTtsEndpoint.orEmpty()) }
     var cloudTtsApiKey by remember { mutableStateOf(prefs.cloudTtsApiKey.orEmpty()) }
@@ -1223,6 +1225,36 @@ fun SettingsScreen(
                         )
                     }
 
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Whisper app-name prompt (EN only)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Default ON. Biases clean English clips with top 12 installed app labels.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = whisperAppPromptEnabled,
+                            onCheckedChange = { enabled ->
+                                whisperAppPromptEnabled = enabled
+                                prefs.whisperAppPromptEnabled = enabled
+                            },
+                            modifier = Modifier.testTag("whisper_app_prompt_switch")
+                        )
+                    }
+
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
                     Spacer(Modifier.height(14.dp))
@@ -1603,6 +1635,21 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .testTag("speechify_voice_id_input")
                     )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = speechifyModel,
+                        onValueChange = {
+                            speechifyModel = it
+                            prefs.speechifyModel = it.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_MODEL }
+                            voiceTestResults = voiceTestResults - SecurePrefsManager.TTS_ENGINE_SPEECHIFY
+                        },
+                        label = { Text("Speechify model") },
+                        placeholder = { Text(SecurePrefsManager.DEFAULT_SPEECHIFY_MODEL) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speechify_model_input")
+                    )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "Keys stored encrypted locally and never shared between engines. HTTP audio cached in cacheDir/tts_* (24h TTL, max 20 clips); skipped for local PCM engines.",
@@ -1886,12 +1933,14 @@ fun SettingsScreen(
                     prefs.captureTicksEnabled = captureTicksEnabled
                     prefs.debugReadoutEnabled = debugReadoutEnabled
                     prefs.allowSpeechRecognizerFallback = allowSpeechRecognizerFallback
+                    prefs.whisperAppPromptEnabled = whisperAppPromptEnabled
                     prefs.ttsEngineMode = ttsEngineMode
                     prefs.preferNeuralCloudTts = preferNeuralCloudTts
                     prefs.speechifyEnabled = speechifyEnabled
                     prefs.speechifyEndpoint = speechifyEndpoint.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_ENDPOINT }
                     prefs.speechifyApiKey = speechifyApiKey.trim().ifBlank { null }
                     prefs.speechifyVoiceId = speechifyVoiceId.trim().ifBlank { null }
+                    prefs.speechifyModel = speechifyModel.trim().ifBlank { SecurePrefsManager.DEFAULT_SPEECHIFY_MODEL }
                     prefs.cloudTtsEndpoint = cloudTtsEndpoint.trim().ifBlank { null }
                     prefs.cloudTtsApiKey = cloudTtsApiKey.trim().ifBlank { null }
                     prefs.useFlashLiteFallbackModel = useFallback

@@ -123,11 +123,22 @@ class GroqWhisperTranscriber(
         peakRms: Double,
         meanRms: Double,
         noiseFloor: Double,
-        speechGate: Double
+        speechGate: Double,
+        installedAppLabels: List<String> = emptyList()
     ): WhisperResult = withContext(Dispatchers.IO) {
         val langSpec = AiModelConfig.resolveSttLanguage(prefs.sttLanguageMode)
         val reqLangLabel = langSpec.whisperLanguageParam ?: "auto"
-        val promptToSend = "" // Phase 1: send NO prompt
+        val isCleanClip = noiseFloor <= 0.0 || peakRms >= noiseFloor * CLEAN_PROMPT_FLOOR_MULTIPLIER
+        val promptToSend = if (
+            prefs.whisperAppPromptEnabled &&
+            langSpec.mode == "en" &&
+            isCleanClip &&
+            installedAppLabels.isNotEmpty()
+        ) {
+            installedAppLabels.take(12).joinToString(", ")
+        } else {
+            ""
+        }
 
         val groqKey = prefs.groqApiKey?.trim().orEmpty()
         if (groqKey.isEmpty()) {
@@ -171,7 +182,7 @@ class GroqWhisperTranscriber(
                 TAG,
                 "Whisper request -> bytes=${tempWav.length()} dur=${durationMs}ms " +
                     "peak=${peakRms.toInt()} mean=${meanRms.toInt()} floor=${noiseFloor.toInt()} " +
-                    "gate=${speechGate.toInt()} lang=$reqLangLabel prompt=\"<none>\" ${rateLimitManager.debugSummary()}"
+                    "gate=${speechGate.toInt()} lang=$reqLangLabel prompt=\"${promptToSend.ifBlank { "<none>" }}\" ${rateLimitManager.debugSummary()}"
             )
             uploadToGroqWhisper(
                 groqKey = groqKey,
@@ -381,11 +392,17 @@ class GroqWhisperTranscriber(
         val norm = normalizeForFilter(raw)
         if (norm.isEmpty()) return false
         if (promptSent.isNotBlank()) {
-            if (PROMPT_PHRASES.contains(norm)) return true
+            val promptNorm = normalizeForFilter(promptSent)
+            if (norm == promptNorm) return true
+            val dynamicPromptWords = promptNorm.split(' ').filter { it.isNotBlank() }.toSet()
             val words = norm.split(' ').filter { it.isNotBlank() }
-            if (words.isEmpty()) return false
-            val overlap = words.count { PROMPT_WORDS.contains(it) }
-            return overlap.toDouble() / words.size.toDouble() >= PROMPT_ECHO_OVERLAP_RATIO
+            if (words.size >= 3 && dynamicPromptWords.isNotEmpty()) {
+                val overlap = words.count { dynamicPromptWords.contains(it) }
+                if (overlap.toDouble() / words.size.toDouble() >= PROMPT_ECHO_OVERLAP_RATIO) {
+                    return true
+                }
+            }
+            return false
         }
         // Even with no prompt sent, drop the full multi-phrase legacy prompt echo if cached server-side
         return norm == LEGACY_PROMPT_ECHO_NORM
@@ -448,9 +465,38 @@ class GroqWhisperTranscriber(
         private const val BITS_PER_SAMPLE = ContinuousListener.BITS_PER_SAMPLE
 
         private const val PROMPT_ECHO_OVERLAP_RATIO = 0.60
+        private const val CLEAN_PROMPT_FLOOR_MULTIPLIER = 6.0
         private const val LEGACY_PROMPT_ECHO_NORM = "open chrome open whatsapp stop"
         private val PROMPT_PHRASES = setOf("open chrome", "open whatsapp", "stop")
         private val PROMPT_WORDS = setOf("open", "chrome", "whatsapp", "stop")
+
+        fun buildWavBytes(
+            pcmData: ByteArray,
+            sampleRate: Int = SAMPLE_RATE_HZ,
+            channels: Int = CHANNELS,
+            bitsPerSample: Int = BITS_PER_SAMPLE
+        ): ByteArray {
+            val byteRate = sampleRate * channels * bitsPerSample / 8
+            val blockAlign = channels * bitsPerSample / 8
+            val dataLen = pcmData.size
+            val out = ByteArray(44 + dataLen)
+            val header = ByteBuffer.wrap(out, 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+            header.put("RIFF".toByteArray(Charsets.US_ASCII))
+            header.putInt(36 + dataLen)
+            header.put("WAVE".toByteArray(Charsets.US_ASCII))
+            header.put("fmt ".toByteArray(Charsets.US_ASCII))
+            header.putInt(16)
+            header.putShort(1)
+            header.putShort(channels.toShort())
+            header.putInt(sampleRate)
+            header.putInt(byteRate)
+            header.putShort(blockAlign.toShort())
+            header.putShort(bitsPerSample.toShort())
+            header.put("data".toByteArray(Charsets.US_ASCII))
+            header.putInt(dataLen)
+            System.arraycopy(pcmData, 0, out, 44, dataLen)
+            return out
+        }
 
         private val HALLUCINATION_EXACT = setOf(
             "thank you", "thanks", "thank you for watching", "thanks for watching",

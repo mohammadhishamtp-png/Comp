@@ -1,5 +1,7 @@
 package com.adhdcompanion.focus.data.remote
 
+import android.util.Base64
+import com.adhdcompanion.focus.data.ai.AiModelConfig
 import com.adhdcompanion.focus.data.ai.RateLimitManager
 import com.adhdcompanion.focus.data.ai.RateLimitedProvider
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
@@ -486,6 +488,78 @@ Respond ONLY with JSON matching this schema:
             null
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    /**
+     * Transcribes a WAV audio clip inline via Gemini (`AiModelConfig.GEMINI_AUDIO_STT_MODEL`)
+     * when Groq Whisper is rate limited or unavailable. Respects [RateLimitManager].
+     */
+    suspend fun transcribeAudioWav(
+        wavBytes: ByteArray,
+        languageMode: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (wavBytes.isEmpty()) return@withContext Result.success("")
+        val key = prefs.geminiApiKey?.trim()?.trim('"', '\'')
+            ?.takeIf { it.isNotBlank() }
+            ?: return@withContext Result.failure(IllegalStateException("No Gemini API key configured."))
+
+        val acquire = rateLimitManager.tryAcquire(
+            provider = RateLimitedProvider.GEMINI,
+            consumeHourlySlot = true,
+            enforceMinInterval = true
+        )
+        if (!acquire.allowed) {
+            return@withContext Result.failure(IllegalStateException(acquire.reason ?: "Gemini rate limited."))
+        }
+
+        val langInstruction = when (languageMode) {
+            "ml" -> "Malayalam"
+            "en" -> "English"
+            else -> "the exact language spoken (English, Malayalam, or Manglish)"
+        }
+        val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val request = GeminiRequest(
+            contents = listOf(
+                GeminiContent(
+                    role = "user",
+                    parts = listOf(
+                        GeminiPart(
+                            text = "Transcribe this audio clip verbatim as plain text only in $langInstruction. " +
+                                "No commentary, no quotes, no markdown. If there is no clear speech, return an empty string."
+                        ),
+                        GeminiPart(
+                            inlineData = GeminiInlineData(
+                                mimeType = "audio/wav",
+                                data = b64
+                            )
+                        )
+                    )
+                )
+            ),
+            generationConfig = GeminiGenerationConfig(
+                temperature = 0.0,
+                maxOutputTokens = 256
+            )
+        )
+
+        try {
+            val response = api.generateContent(AiModelConfig.GEMINI_AUDIO_STT_MODEL, key, request)
+            rateLimitManager.recordSuccess(RateLimitedProvider.GEMINI)
+            val text = response.candidates?.firstOrNull()?.content?.parts
+                ?.firstOrNull { !it.text.isNullOrBlank() }?.text?.trim().orEmpty()
+            Result.success(text)
+        } catch (e: HttpException) {
+            if (e.code() == 429) {
+                val decision = rateLimitManager.recordRateLimited(
+                    RateLimitedProvider.GEMINI,
+                    e.response()?.headers()?.get("Retry-After")
+                )
+                return@withContext Result.failure(IllegalStateException(decision.reason ?: "Gemini HTTP 429", e))
+            }
+            Result.failure(formatHttpException(e, AiModelConfig.GEMINI_AUDIO_STT_MODEL))
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 }

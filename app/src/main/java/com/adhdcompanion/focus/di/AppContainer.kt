@@ -18,6 +18,7 @@ import com.adhdcompanion.focus.jarvis.IntentFastPath
 import com.adhdcompanion.focus.jarvis.JarvisActionExecutor
 import com.adhdcompanion.focus.jarvis.ScreenAgentLoop
 import com.adhdcompanion.focus.jarvis.SecurityGateManager
+import com.adhdcompanion.focus.jarvis.VoskSttEngine
 import com.adhdcompanion.focus.jarvis.WebDownloadAgent
 import com.adhdcompanion.focus.data.calendar.GoogleCalendarSyncManager
 import com.adhdcompanion.focus.data.local.AppDatabase
@@ -101,7 +102,7 @@ class AppContainer(context: Context) {
     }
 
     val rateLimitManager: RateLimitManager by lazy {
-        RateLimitManager()
+        RateLimitManager(prefs)
     }
 
     val geminiRepository: GeminiRepository by lazy {
@@ -170,6 +171,10 @@ class AppContainer(context: Context) {
 
     val groqWhisperTranscriber: GroqWhisperTranscriber by lazy {
         GroqWhisperTranscriber(appContext, prefs, rateLimitManager)
+    }
+
+    val voskSttEngine: VoskSttEngine by lazy {
+        VoskSttEngine(appContext)
     }
 
     val securityGateManager: SecurityGateManager by lazy {

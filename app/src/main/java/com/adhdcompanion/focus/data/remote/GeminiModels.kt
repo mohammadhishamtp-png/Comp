@@ -18,7 +18,8 @@ data class GeminiContent(
 )
 
 data class GeminiPart(
-    val text: String? = null
+    val text: String? = null,
+    val inlineData: GeminiInlineData? = null
 )
 
 data class GeminiGenerationConfig(
