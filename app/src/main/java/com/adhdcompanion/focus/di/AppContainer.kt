@@ -10,6 +10,7 @@ import com.adhdcompanion.focus.blocker.FocusLockManager
 import com.adhdcompanion.focus.data.ai.ActionRouter
 import com.adhdcompanion.focus.data.ai.HybridDoubtEngine
 import com.adhdcompanion.focus.data.ai.LocalLiteRtEngine
+import com.adhdcompanion.focus.data.ai.RateLimitManager
 import com.adhdcompanion.focus.jarvis.CallAgentManager
 import com.adhdcompanion.focus.jarvis.FaceAuthManager
 import com.adhdcompanion.focus.jarvis.GroqWhisperTranscriber
@@ -99,8 +100,12 @@ class AppContainer(context: Context) {
         FocusSoundscapeEngine()
     }
 
+    val rateLimitManager: RateLimitManager by lazy {
+        RateLimitManager()
+    }
+
     val geminiRepository: GeminiRepository by lazy {
-        GeminiRepository(prefs)
+        GeminiRepository(prefs, rateLimitManager)
     }
 
     val localLiteRtEngine: LocalLiteRtEngine by lazy {
@@ -148,7 +153,7 @@ class AppContainer(context: Context) {
     }
 
     val actionRouter: ActionRouter by lazy {
-        ActionRouter(prefs)
+        ActionRouter(prefs, rateLimitManager)
     }
 
     val webDownloadAgent: WebDownloadAgent by lazy {
@@ -164,7 +169,7 @@ class AppContainer(context: Context) {
     }
 
     val groqWhisperTranscriber: GroqWhisperTranscriber by lazy {
-        GroqWhisperTranscriber(appContext, prefs)
+        GroqWhisperTranscriber(appContext, prefs, rateLimitManager)
     }
 
     val securityGateManager: SecurityGateManager by lazy {

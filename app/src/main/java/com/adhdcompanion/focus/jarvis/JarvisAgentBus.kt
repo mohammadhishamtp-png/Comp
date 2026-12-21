@@ -4,6 +4,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class ConversationTurn(
@@ -11,6 +14,25 @@ data class ConversationTurn(
     val assistantText: String,
     val timestampMillis: Long = System.currentTimeMillis()
 )
+
+data class DebugTurnEntry(
+    val sttRaw: String,
+    val engine: String,
+    val routedAction: String,
+    val reply: String,
+    val ttsEngine: String,
+    val floor: Int,
+    val gate: Int,
+    val rateLimitState: String,
+    val timestampMillis: Long = System.currentTimeMillis()
+) {
+    fun formatLine(): String {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(timestampMillis))
+        val stt = sttRaw.replace('\n', ' ').trim().ifBlank { "<empty>" }.take(60)
+        val rep = reply.replace('\n', ' ').trim().ifBlank { "<none>" }.take(60)
+        return "[$ts] stt=\"$stt\" ($engine) -> $routedAction | reply=\"$rep\" | tts=$ttsEngine | floor=$floor gate=$gate | $rateLimitState"
+    }
+}
 
 data class JarvisAgentState(
     val isServiceRunning: Boolean = false,
@@ -26,18 +48,25 @@ data class JarvisAgentState(
     val lastSttRaw: String? = null,
     val lastSttLangLabel: String? = null,
     val lastTtsFinal: String? = null,
+    val lastTtsEngine: String = "auto",
+    val vadFloor: Int = 0,
+    val vadGate: Int = 350,
+    val vadState: String = "STOPPED",
+    val rateLimitSummary: String = "groq=0/h(ok) gemini=0/h(ok)",
     val debugLine: String? = null,
+    val recentDebugTurns: List<DebugTurnEntry> = emptyList(),
     val turnId: Long = 0L,
     val needsAccessibility: Boolean = false
 )
 
 /**
- * Lightweight shared state bus, 6-turn rolling conversation memory, and global
- * STOP AGENT kill-switch shared between JarvisForegroundService, ScreenAgentLoop,
+ * Lightweight shared state bus, 6-turn rolling conversation memory, 5-turn selectable debug log,
+ * and global STOP AGENT kill-switch shared between JarvisForegroundService, ScreenAgentLoop,
  * WebDownloadAgent, and Compose UI.
  */
 object JarvisAgentBus {
     private const val MAX_HISTORY_TURNS = 6
+    private const val MAX_DEBUG_TURNS = 5
 
     private val _state = MutableStateFlow(JarvisAgentState())
     val state: StateFlow<JarvisAgentState> = _state.asStateFlow()
@@ -51,6 +80,16 @@ object JarvisAgentBus {
 
     fun updateState(transform: (JarvisAgentState) -> JarvisAgentState) {
         _state.update(transform)
+    }
+
+    fun recordDebugTurn(entry: DebugTurnEntry) {
+        _state.update { current ->
+            val updated = (listOf(entry) + current.recentDebugTurns).take(MAX_DEBUG_TURNS)
+            current.copy(
+                recentDebugTurns = updated,
+                debugLine = entry.formatLine()
+            )
+        }
     }
 
     fun recordTurn(userText: String, assistantText: String) {

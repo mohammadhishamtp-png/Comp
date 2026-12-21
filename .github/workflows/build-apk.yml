@@ -8,10 +8,6 @@ on:
 permissions:
   contents: write
 
-env:
-  # Pinned sherpa-onnx release tag whose Kotlin API uses OfflineTts(AssetManager?, OfflineTtsConfig)
-  SHERPA_ONNX_TAG: v2.0.4
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -147,26 +143,12 @@ jobs:
           set -euo pipefail
           mkdir -p app/libs app/src/main/assets/tts_models
 
-          # (a) Download pinned sherpa-onnx AAR tag (never "latest"; no secrets/vars required)
+          # (a) Resolve newest non-prerelease ^v1.x.y release that ships sherpa-onnx-<ver>.aar
+          # (avoids v2.x which deprecates and ignores --vits-data-dir for Piper/espeak-ng-data)
           if ! find app/libs -maxdepth 1 -name 'sherpa-onnx*.aar' -size +0c | grep -q .; then
-            PINNED_TAG="${SHERPA_ONNX_TAG}"
-            PINNED_VER="${PINNED_TAG#v}"
-            DIRECT_AAR_NAME="sherpa-onnx-${PINNED_VER}.aar"
-            DIRECT_AAR_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/${PINNED_TAG}/${DIRECT_AAR_NAME}"
-            echo "Downloading pinned Sherpa-ONNX AAR from tag ${PINNED_TAG}: ${DIRECT_AAR_NAME}"
-            if curl -fL --retry 3 -o "app/libs/${DIRECT_AAR_NAME}" "${DIRECT_AAR_URL}"; then
-              if [ ! -s "app/libs/${DIRECT_AAR_NAME}" ]; then
-                rm -f "app/libs/${DIRECT_AAR_NAME}"
-                echo "::error::Downloaded app/libs/${DIRECT_AAR_NAME} is empty."
-                exit 1
-              fi
-            else
-              rm -f "app/libs/${DIRECT_AAR_NAME}"
-              echo "Direct URL ${DIRECT_AAR_URL} not found; resolving asset inside pinned tag ${PINNED_TAG}..."
-              AAR_INFO=$(python3 - <<'PY'
+            AAR_INFO=$(python3 - <<'PY'
           import json, os, re, sys, urllib.request
 
-          tag = os.environ["SHERPA_ONNX_TAG"].strip()
           token = os.environ.get("GH_TOKEN", "")
           headers = {
               "Accept": "application/vnd.github+json",
@@ -175,40 +157,60 @@ jobs:
           if token:
               headers["Authorization"] = f"Bearer {token}"
 
-          url = f"https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/{tag}"
-          req = urllib.request.Request(url, headers=headers)
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              release = json.loads(resp.read().decode("utf-8"))
+          tag_re = re.compile(r"^v(1)\.(\d+)\.(\d+)$")
+          best = None  # ((major, minor, patch), tag, asset_name, dl_url)
 
-          assets = release.get("assets", [])
-          preferred = None
-          fallback = None
-          for asset in assets:
-              name = asset.get("name", "")
-              if re.match(r"^sherpa-onnx-.*\.aar$", name, re.IGNORECASE):
-                  dl = asset.get("browser_download_url", "")
-                  if dl and "rknn" not in name.lower() and "static" not in name.lower():
-                      preferred = (name, dl)
-                      break
-                  if dl and fallback is None:
-                      fallback = (name, dl)
+          for page in range(1, 6):
+              url = f"https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=50&page={page}"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+              if not releases:
+                  break
+              for rel in releases:
+                  if rel.get("draft") or rel.get("prerelease"):
+                      continue
+                  tag = (rel.get("tag_name") or "").strip()
+                  m = tag_re.match(tag)
+                  if not m:
+                      continue
+                  ver_str = tag[1:]
+                  expected_name = f"sherpa-onnx-{ver_str}.aar"
+                  chosen_asset = None
+                  for asset in rel.get("assets", []):
+                      name = asset.get("name", "")
+                      dl = asset.get("browser_download_url", "")
+                      if not dl:
+                          continue
+                      if name == expected_name:
+                          chosen_asset = (name, dl)
+                          break
+                  if chosen_asset is None:
+                      continue
+                  ver_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                  if best is None or ver_tuple > best[0]:
+                      best = (ver_tuple, tag, chosen_asset[0], chosen_asset[1])
+              if len(releases) < 50:
+                  break
 
-          chosen = preferred or fallback
-          if not chosen:
-              print(f"::error::No sherpa-onnx-*.aar asset found in pinned tag {tag}.", file=sys.stderr)
+          if best is None:
+              print("::error::No non-prerelease v1.x.y sherpa-onnx release found with exact sherpa-onnx-<ver>.aar asset.", file=sys.stderr)
               sys.exit(1)
-          print(f"{chosen[0]}\t{chosen[1]}")
+
+          _, tag, name, dl_url = best
+          print(f"{tag}\t{name}\t{dl_url}")
           PY
-              )
-              AAR_NAME=$(printf '%s' "${AAR_INFO}" | cut -f1)
-              AAR_URL=$(printf '%s' "${AAR_INFO}" | cut -f2)
-              echo "Downloading pinned tag asset: ${AAR_NAME}"
-              curl -fL --retry 3 -o "app/libs/${AAR_NAME}" "${AAR_URL}"
-              if [ ! -s "app/libs/${AAR_NAME}" ]; then
-                rm -f "app/libs/${AAR_NAME}"
-                echo "::error::Downloaded app/libs/${AAR_NAME} is empty."
-                exit 1
-              fi
+            )
+            SELECTED_TAG=$(printf '%s' "${AAR_INFO}" | cut -f1)
+            AAR_NAME=$(printf '%s' "${AAR_INFO}" | cut -f2)
+            AAR_URL=$(printf '%s' "${AAR_INFO}" | cut -f3)
+            echo "Selected sherpa-onnx release tag: ${SELECTED_TAG} (${AAR_NAME})"
+            echo "Download URL: ${AAR_URL}"
+            curl -fL --retry 3 -o "app/libs/${AAR_NAME}" "${AAR_URL}"
+            if [ ! -s "app/libs/${AAR_NAME}" ]; then
+              rm -f "app/libs/${AAR_NAME}"
+              echo "::error::Downloaded app/libs/${AAR_NAME} is empty."
+              exit 1
             fi
           fi
 

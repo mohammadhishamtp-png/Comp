@@ -35,13 +35,14 @@ import kotlin.coroutines.resume
 /**
  * Offline Sherpa-ONNX (`sonnx`) TTS engine isolated behind [SherpaTtsBackend].
  *
- * Matches the pinned `k2-fsa/sherpa-onnx` (`v2.0.4`) Kotlin AAR API:
+ * Matches the `k2-fsa/sherpa-onnx` v1.x Kotlin AAR API (avoiding v2.x which ignores `dataDir`):
  * - `OfflineTts(assetManager: AssetManager? = null, config: OfflineTtsConfig)`
  *   -> passing `null` for `assetManager` loads from absolute filesystem paths in `filesDir/tts_models/`.
  * - Piper/VITS sets `model`, `tokens`, and `dataDir=<filesDir>/tts_models/<model>/espeak-ng-data`.
  *   MMS omits both `lexicon` and `dataDir`.
  * - Compares recursive file counts when copying `assets/tts_models/` so partial `espeak-ng-data`
  *   copies are repaired automatically before `OfflineTts` initializes.
+ * - Immediately self-tests `generate("Hello")` after load; 0 samples marks `sonnx` `"not ready"`.
  * - Logs full path/exists/size/file-count/sampleRate/samples telemetry under logcat tag `KairosTTS`.
  * - If `generate()` returns 0 samples, retries once with trimmed ASCII-normalized text before failing.
  */
@@ -67,6 +68,12 @@ class SherpaTtsEngine(context: Context) {
     @Volatile
     private var lastSampleCount: Int? = null
 
+    @Volatile
+    private var selfTestFailed: Boolean = false
+
+    @Volatile
+    private var selfTestFailureReason: String? = null
+
     private val _statusVersion = MutableStateFlow(0)
     val statusVersion: StateFlow<Int> = _statusVersion.asStateFlow()
 
@@ -88,6 +95,11 @@ class SherpaTtsEngine(context: Context) {
                     _statusVersion.value = _statusVersion.value + 1
                 },
                 onError = { reason ->
+                    recordLoadError(reason, null)
+                },
+                onSelfTestFailed = { reason ->
+                    selfTestFailed = true
+                    selfTestFailureReason = reason
                     recordLoadError(reason, null)
                 }
             )
@@ -287,7 +299,7 @@ class SherpaTtsEngine(context: Context) {
     }
 
     fun isReadyForLanguage(preferMalayalam: Boolean): Boolean {
-        if (!isRuntimeLibraryPresent()) return false
+        if (!isRuntimeLibraryPresent() || selfTestFailed) return false
         return findModelBundle(preferMalayalam, requireEspeakFiles = true) != null
     }
 
@@ -317,6 +329,7 @@ class SherpaTtsEngine(context: Context) {
             !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
             models.isEmpty() || (enBundleAny == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
             enMissingEspeak -> "espeak-ng-data empty/missing for ${enBundleAny!!.displayName}"
+            selfTestFailed -> "not ready: ${selfTestFailureReason ?: "self-test generate(\"Hello\") returned 0 samples"}"
             err != null -> "load failed: $err"
             enBundle != null -> "EN ready: ${enBundle.displayName}"
             else -> "EN: using Android TTS"
@@ -324,6 +337,7 @@ class SherpaTtsEngine(context: Context) {
 
         val mlLine = when {
             !compiled -> "ML: using Android TTS"
+            selfTestFailed -> "ML: not ready (falling back to Android TTS)"
             mlBundle != null -> "ML ready: ${mlBundle.displayName}"
             else -> "ML: using Android TTS"
         }
@@ -333,6 +347,7 @@ class SherpaTtsEngine(context: Context) {
             !runtimeLinked -> "load failed: ${err ?: "sherpa-onnx AAR missing"}"
             models.isEmpty() || (enBundleAny == null && mlBundle == null) -> "compiled, 0 models in filesDir/tts_models/"
             enMissingEspeak -> "espeak-ng-data empty/missing for ${enBundleAny!!.displayName}"
+            selfTestFailed -> "not ready: ${selfTestFailureReason ?: "self-test generate(\"Hello\") returned 0 samples"}"
             err != null -> "load failed: $err"
             else -> listOfNotNull(
                 enBundle?.let { "EN ready: ${it.displayName}" },
@@ -878,7 +893,8 @@ private class ReflectiveSherpaTtsBackend(
     private val vitsConfigCls: Class<*>,
     private val ensureModelFilesComplete: (File) -> Unit,
     private val onDiagnostic: (diagnosticLine: String, sampleRate: Int?, sampleCount: Int?) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onSelfTestFailed: (String) -> Unit
 ) : SherpaTtsBackend {
 
     override val isRuntimeLinked: Boolean = true
@@ -1036,7 +1052,50 @@ private class ReflectiveSherpaTtsBackend(
             "Initializing OfflineTts | model=${modelFile.absolutePath} | tokens=${tokensFile.absolutePath} | " +
                 "dataDir=${if (isMmsModel) "<none/mms>" else dataDir?.absolutePath.orEmpty()}"
         )
-        return instantiateOfflineTts(ttsConfig)
+        val instance = instantiateOfflineTts(ttsConfig)
+        verifySelfTestOrRelease(instance, modelFile, tokensFile, dataDir, isMmsModel)
+        return instance
+    }
+
+    /**
+     * Phase 1 self-test: calls `generate("Hello")` immediately after loading `OfflineTts`.
+     * If 0 samples are returned (for example when an AAR ignores `dataDir`), releases the
+     * instance and marks `sonnx` as "not ready" so `TtsManager` falls through cleanly.
+     */
+    private fun verifySelfTestOrRelease(
+        tts: Any,
+        modelFile: File,
+        tokensFile: File,
+        dataDir: File?,
+        isMmsModel: Boolean
+    ) {
+        val pathSummary = SherpaTtsEngine.buildPathStatusSuffix(modelFile, tokensFile, dataDir, isMmsModel)
+        val result = try {
+            val genMethod = ttsCls.getMethod(
+                "generate",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType
+            )
+            invokeGenerate(genMethod, tts, "Hello", "self-test")
+        } catch (t: Throwable) {
+            val detail = "sonnx self-test generate(\"Hello\") threw ${SherpaTtsEngine.formatThrowable(t)}"
+            runCatching { ttsCls.getMethod("release").invoke(tts) }
+            onDiagnostic(pathSummary, 0, 0)
+            onSelfTestFailed(detail)
+            throw IllegalStateException(detail, t)
+        }
+        val sr = result?.sampleRate ?: 0
+        val count = result?.samples?.size ?: 0
+        onDiagnostic(pathSummary, sr, count)
+        if (result == null || count == 0) {
+            val detail = "self-test generate(\"Hello\") returned 0 samples (sr=$sr)"
+            Log.e(SherpaTtsEngine.TAG, "sonnx $detail | $pathSummary")
+            runCatching { ttsCls.getMethod("release").invoke(tts) }
+            onSelfTestFailed(detail)
+            throw IllegalStateException(detail)
+        }
+        Log.i(SherpaTtsEngine.TAG, "sonnx self-test PASSED: generate(\"Hello\") sr=$sr samples=$count")
     }
 
     /**
@@ -1133,7 +1192,8 @@ private class ReflectiveSherpaTtsBackend(
         fun createOrNoOp(
             ensureModelFilesComplete: (File) -> Unit,
             onDiagnostic: (diagnosticLine: String, sampleRate: Int?, sampleCount: Int?) -> Unit,
-            onError: (String) -> Unit
+            onError: (String) -> Unit,
+            onSelfTestFailed: (String) -> Unit
         ): SherpaTtsBackend {
             return try {
                 val ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts")
@@ -1147,7 +1207,8 @@ private class ReflectiveSherpaTtsBackend(
                     vitsConfigCls = vitsConfigCls,
                     ensureModelFilesComplete = ensureModelFilesComplete,
                     onDiagnostic = onDiagnostic,
-                    onError = onError
+                    onError = onError,
+                    onSelfTestFailed = onSelfTestFailed
                 )
             } catch (t: Throwable) {
                 val detail = SherpaTtsEngine.formatThrowable(t)

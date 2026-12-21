@@ -85,7 +85,10 @@ sealed interface ActionRouteResult {
  * at temperature = 0.2 while keeping normal Q&A as plain text.
  * Uses `openai/gpt-oss-120b` primary with `openai/gpt-oss-20b` fallback.
  */
-class ActionRouter(private val prefs: SecurePrefsManager) {
+class ActionRouter(
+    private val prefs: SecurePrefsManager,
+    private val rateLimitManager: RateLimitManager = RateLimitManager()
+) {
 
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -121,6 +124,15 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
             append(userMessage)
         }
 
+        val rlCheck = rateLimitManager.tryAcquire(
+            provider = RateLimitedProvider.GROQ,
+            consumeHourlySlot = false,
+            enforceMinInterval = false
+        )
+        if (!rlCheck.allowed) {
+            return@withContext ActionRouteResult.Unavailable(rlCheck.reason ?: "Groq rate limited.")
+        }
+
         for (model in models) {
             try {
                 val raw = callGroq(groqKey, model, SYSTEM_PROMPT, userPayload)
@@ -130,6 +142,8 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
                 } else {
                     ActionRouteResult.PlainText(text = raw.trim(), modelUsed = model)
                 }
+            } catch (e: RateLimitException) {
+                return@withContext ActionRouteResult.Unavailable(e.message ?: "Groq rate limited.")
             } catch (e: IOException) {
                 lastError = e.message ?: "Network error contacting Groq."
             } catch (e: Exception) {
@@ -138,6 +152,8 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
         }
         ActionRouteResult.Unavailable(lastError)
     }
+
+    private class RateLimitException(message: String) : IOException(message)
 
     /**
      * Picks the best download link index from a numbered list of extracted DOM links
@@ -202,11 +218,28 @@ class ActionRouter(private val prefs: SecurePrefsManager) {
             .post(gson.toJson(body).toRequestBody(jsonMediaType))
             .build()
 
+        val acquire = rateLimitManager.tryAcquire(
+            provider = RateLimitedProvider.GROQ,
+            consumeHourlySlot = true,
+            enforceMinInterval = false
+        )
+        if (!acquire.allowed) {
+            throw RateLimitException(acquire.reason ?: "Groq rate limited.")
+        }
+
         httpClient.newCall(request).execute().use { response ->
             val rawBody = response.body?.string().orEmpty()
+            if (response.code == 429) {
+                val decision = rateLimitManager.recordRateLimited(
+                    RateLimitedProvider.GROQ,
+                    response.header("Retry-After")
+                )
+                throw RateLimitException(decision.reason ?: "Groq HTTP 429")
+            }
             if (!response.isSuccessful) {
                 throw IOException("Groq HTTP ${response.code}: ${rawBody.take(180)}")
             }
+            rateLimitManager.recordSuccess(RateLimitedProvider.GROQ)
             val root = JsonParser.parseString(rawBody).asJsonObject
             val choices = root.getAsJsonArray("choices")
             if (choices == null || choices.size() == 0) {

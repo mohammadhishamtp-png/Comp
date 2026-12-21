@@ -199,6 +199,7 @@ fun SettingsScreen(
     var callSpeakerphoneEnabled by remember { mutableStateOf(prefs.callSpeakerphoneEnabled) }
     var captureTicksEnabled by remember { mutableStateOf(prefs.captureTicksEnabled) }
     var debugReadoutEnabled by remember { mutableStateOf(prefs.debugReadoutEnabled) }
+    var allowSpeechRecognizerFallback by remember { mutableStateOf(prefs.allowSpeechRecognizerFallback) }
     var ttsEngineMode by remember { mutableStateOf(prefs.ttsEngineMode) }
     var preferNeuralCloudTts by remember { mutableStateOf(prefs.preferNeuralCloudTts) }
     var speechifyEnabled by remember { mutableStateOf(prefs.speechifyEnabled) }
@@ -1192,6 +1193,36 @@ fun SettingsScreen(
                         )
                     }
 
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Allow SpeechRecognizer fallback (beeps)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OnAmoled
+                            )
+                            Text(
+                                "Default OFF. Only use Android SpeechRecognizer as a last resort if Groq Whisper fails. Causes system start/stop beeps.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnAmoledMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = allowSpeechRecognizerFallback,
+                            onCheckedChange = { enabled ->
+                                allowSpeechRecognizerFallback = enabled
+                                prefs.allowSpeechRecognizerFallback = enabled
+                            },
+                            modifier = Modifier.testTag("allow_sr_fallback_switch")
+                        )
+                    }
+
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider(thickness = 0.5.dp, color = AmoledOutlineSubtle)
                     Spacer(Modifier.height(14.dp))
@@ -1854,6 +1885,7 @@ fun SettingsScreen(
                     prefs.sttLanguageMode = sttLanguageMode
                     prefs.captureTicksEnabled = captureTicksEnabled
                     prefs.debugReadoutEnabled = debugReadoutEnabled
+                    prefs.allowSpeechRecognizerFallback = allowSpeechRecognizerFallback
                     prefs.ttsEngineMode = ttsEngineMode
                     prefs.preferNeuralCloudTts = preferNeuralCloudTts
                     prefs.speechifyEnabled = speechifyEnabled

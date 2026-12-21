@@ -9,6 +9,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
+import com.adhdcompanion.focus.jarvis.JarvisAgentBus
 import com.google.gson.Gson
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
@@ -375,6 +376,7 @@ class TtsManager(
                     onAudioStarted = {
                         if (settled.compareAndSet(false, true)) {
                             cancelActiveTimeout()
+                            JarvisAgentBus.updateState { it.copy(lastTtsEngine = "sonnx") }
                         }
                     },
                     onFailedBeforeAudio = { reason ->
@@ -420,6 +422,7 @@ class TtsManager(
                     onAudioStarted = {
                         if (settled.compareAndSet(false, true)) {
                             cancelActiveTimeout()
+                            JarvisAgentBus.updateState { it.copy(lastTtsEngine = "custom_http") }
                         }
                     },
                     onSuccessDone = {
@@ -462,6 +465,7 @@ class TtsManager(
                     onAudioStarted = {
                         if (settled.compareAndSet(false, true)) {
                             cancelActiveTimeout()
+                            JarvisAgentBus.updateState { it.copy(lastTtsEngine = "speechify") }
                         }
                     },
                     onSuccessDone = {
@@ -480,6 +484,7 @@ class TtsManager(
 
             else -> {
                 Log.i(TAG, "TTS engine chosen: Android TTS (lang=$languageCode, turnId=$turnId)")
+                JarvisAgentBus.updateState { it.copy(lastTtsEngine = "android") }
                 mainHandler.post { onFallbackLocal(cleaned) }
             }
         }

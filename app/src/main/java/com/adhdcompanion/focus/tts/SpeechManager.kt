@@ -12,6 +12,7 @@ import android.util.Base64
 import android.util.Log
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.adhdcompanion.focus.data.remote.GeminiRepository
+import com.adhdcompanion.focus.jarvis.JarvisAgentBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -381,6 +382,7 @@ class SpeechManager(
     }
 
     private fun speakBilingualAndroid(text: String, turnId: Long, onDone: (() -> Unit)?) {
+        JarvisAgentBus.updateState { it.copy(lastTtsEngine = "android") }
         val segments = BilingualTextSplitter.split(text)
         if (segments.isEmpty()) {
             speakingFlag.set(false)

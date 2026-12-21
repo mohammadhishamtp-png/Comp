@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -239,14 +240,44 @@ fun DoubtSolverScreen(container: AppContainer) {
                     )
                 }
 
-                if (container.prefs.debugReadoutEnabled && !agentState.debugLine.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = agentState.debugLine.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.testTag("jarvis_debug_readout")
-                    )
+                if (container.prefs.debugReadoutEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("jarvis_debug_readout")
+                    ) {
+                        SelectionContainer {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "VAD=${agentState.vadState} floor=${agentState.vadFloor} gate=${agentState.vadGate} | ${agentState.rateLimitSummary} | tts=${agentState.lastTtsEngine}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (agentState.recentDebugTurns.isEmpty()) {
+                                    Text(
+                                        text = agentState.debugLine ?: "No turns captured yet.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    agentState.recentDebugTurns.take(5).forEach { entry ->
+                                        Text(
+                                            text = entry.formatLine(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (!state.jarvisAccessibilityEnabled || state.jarvisNeedsAccessibility || agentState.needsAccessibility) {

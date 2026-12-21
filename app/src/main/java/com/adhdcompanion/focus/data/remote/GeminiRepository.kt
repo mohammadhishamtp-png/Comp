@@ -1,5 +1,7 @@
 package com.adhdcompanion.focus.data.remote
 
+import com.adhdcompanion.focus.data.ai.RateLimitManager
+import com.adhdcompanion.focus.data.ai.RateLimitedProvider
 import com.adhdcompanion.focus.data.prefs.SecurePrefsManager
 import com.adhdcompanion.focus.model.BlockCategory
 import com.adhdcompanion.focus.model.DayBlock
@@ -25,7 +27,10 @@ import java.util.concurrent.TimeUnit
  * the same baked-in tone rules: warm, calm, peer-like, zero guilt-tripping,
  * never an overwhelming list, always one concrete low-friction physical action first.
  */
-class GeminiRepository(private val prefs: SecurePrefsManager) {
+class GeminiRepository(
+    private val prefs: SecurePrefsManager,
+    private val rateLimitManager: RateLimitManager = RateLimitManager()
+) {
 
     private val gson = Gson()
 
@@ -406,10 +411,27 @@ Respond ONLY with JSON matching this schema:
     ): GeminiResponse {
         var attempt = 0
         while (true) {
+            val acquire = rateLimitManager.tryAcquire(
+                provider = RateLimitedProvider.GEMINI,
+                consumeHourlySlot = true,
+                enforceMinInterval = false
+            )
+            if (!acquire.allowed) {
+                throw IllegalStateException(acquire.reason ?: "Gemini rate limited.")
+            }
             try {
-                return api.generateContent(model, apiKey, request)
+                val resp = api.generateContent(model, apiKey, request)
+                rateLimitManager.recordSuccess(RateLimitedProvider.GEMINI)
+                return resp
             } catch (e: HttpException) {
-                val retryable = e.code() == 503 || e.code() == 429 || e.code() == 500
+                if (e.code() == 429) {
+                    val decision = rateLimitManager.recordRateLimited(
+                        RateLimitedProvider.GEMINI,
+                        e.response()?.headers()?.get("Retry-After")
+                    )
+                    throw IllegalStateException(decision.reason ?: "Gemini HTTP 429", e)
+                }
+                val retryable = e.code() == 503 || e.code() == 500
                 if (!retryable || attempt >= 2) throw e
                 delay(1200L * (attempt + 1))
                 attempt++
@@ -431,7 +453,13 @@ Respond ONLY with JSON matching this schema:
      */
     suspend fun generateSpeechAudio(text: String): GeminiInlineData? = withContext(Dispatchers.IO) {
         val key = prefs.geminiApiKey?.trim()?.trim('"', '\'') ?: return@withContext null
-        runCatching {
+        val acquire = rateLimitManager.tryAcquire(
+            provider = RateLimitedProvider.GEMINI,
+            consumeHourlySlot = true,
+            enforceMinInterval = false
+        )
+        if (!acquire.allowed) return@withContext null
+        try {
             val request = GeminiRequest(
                 contents = listOf(GeminiContent(role = "user", parts = listOf(GeminiPart(text = text)))),
                 generationConfig = GeminiGenerationConfig(
@@ -446,7 +474,18 @@ Respond ONLY with JSON matching this schema:
                 )
             )
             val response = api.generateSpeech(ttsModel, key, request)
+            rateLimitManager.recordSuccess(RateLimitedProvider.GEMINI)
             response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.inlineData
-        }.getOrNull()
+        } catch (e: HttpException) {
+            if (e.code() == 429) {
+                rateLimitManager.recordRateLimited(
+                    RateLimitedProvider.GEMINI,
+                    e.response()?.headers()?.get("Retry-After")
+                )
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

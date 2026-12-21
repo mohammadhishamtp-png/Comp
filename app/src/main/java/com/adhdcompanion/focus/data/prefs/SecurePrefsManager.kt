@@ -160,6 +160,11 @@ class SecurePrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_DEBUG_READOUT_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_DEBUG_READOUT_ENABLED, value).apply()
 
+    /** Opt-in last-resort SpeechRecognizer fallback (default OFF because it plays system beeps). */
+    var allowSpeechRecognizerFallback: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_SR_FALLBACK, false)
+        set(value) = prefs.edit().putBoolean(KEY_ALLOW_SR_FALLBACK, value).apply()
+
     /** Selected TTS engine mode: auto | sonnx | android | custom_http | speechify. */
     var ttsEngineMode: String
         get() = prefs.getString(KEY_TTS_ENGINE_MODE, TTS_ENGINE_AUTO) ?: TTS_ENGINE_AUTO
@@ -285,6 +290,7 @@ class SecurePrefsManager(context: Context) {
         private const val KEY_CALL_SPEAKERPHONE = "jarvis_call_speakerphone_enabled"
         private const val KEY_CAPTURE_TICKS_ENABLED = "jarvis_capture_ticks_enabled"
         private const val KEY_DEBUG_READOUT_ENABLED = "jarvis_debug_readout_enabled"
+        private const val KEY_ALLOW_SR_FALLBACK = "jarvis_allow_sr_fallback"
         private const val KEY_TTS_ENGINE_MODE = "jarvis_tts_engine_mode"
         private const val KEY_PREFER_NEURAL_CLOUD_TTS = "jarvis_prefer_neural_cloud_tts"
         private const val KEY_SPEECHIFY_ENABLED = "jarvis_speechify_enabled"

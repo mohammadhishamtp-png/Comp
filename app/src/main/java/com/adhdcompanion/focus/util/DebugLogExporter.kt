@@ -24,9 +24,9 @@ object DebugLogExporter {
     private val ALLOWED_TAGS = listOf(
         "KairosTTS",
         "sherpa-onnx",
-        "KairosSTT",
-        "GroqWhisper",
+        "GroqWhisperSTT",
         "JarvisService",
+        "KairosDebug",
         "AndroidRuntime"
     )
 
